@@ -1,0 +1,57 @@
+name: iPad app
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  TRACEPORT: https://github.com/harrison001/traceport
+  TRACEPORT_COMMIT: e07d6e3af6bf98e3cfc9bfee64e4b49ec61c01b7
+jobs:
+  ipa:
+    runs-on: macos-26-intel   # GitHub is often out of its Apple-chip Macs; either kind builds for the iPad
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get TracePort at the version Suara is made for
+        run: |
+          git init -q tp && cd tp
+          git fetch -q --depth 1 "$TRACEPORT" "$TRACEPORT_COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+      - name: Test and build the Rust half
+        working-directory: rust
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo test --locked -p suara-core -p suara-ios
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --locked --release -p suara-ios --target aarch64-apple-ios
+      - name: Turn TracePort into Suara
+        working-directory: rust
+        run: |
+          cargo run --locked -p suara-patch -- "$GITHUB_WORKSPACE/tp" "$GITHUB_WORKSPACE/ios" ios/include/suara.h
+          cp target/aarch64-apple-ios/release/libsuara.a "$GITHUB_WORKSPACE/tp/libs/suara/"
+      - name: Build the app
+        working-directory: tp
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -project Moonlight.xcodeproj -scheme Moonlight -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build \
+            > "$GITHUB_WORKSPACE/xcodebuild.log" 2>&1 \
+            || { grep -E 'error:' "$GITHUB_WORKSPACE/xcodebuild.log" || tail -80 "$GITHUB_WORKSPACE/xcodebuild.log"; exit 1; }
+          tail -3 "$GITHUB_WORKSPACE/xcodebuild.log"
+      - name: Pack the IPA
+        run: |
+          mkdir Payload
+          cp -R tp/build/Build/Products/Release-iphoneos/Suara.app Payload/
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' Payload/Suara.app/Info.plist
+          zip -qry Suara.ipa Payload
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Suara
+          path: |
+            Suara.ipa
+            xcodebuild.log
