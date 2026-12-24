@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["core", "ios", "pc", "patch"]
+# The iPad build only needs `ios`; the Windows program only needs `pc`.
+default-members = ["core"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
