@@ -1,0 +1,12 @@
+[package]
+name = "suara-ios"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "suara"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+suara-core = { path = "../core" }
