@@ -1,0 +1,654 @@
+# What Suara changes in TracePort. Applied by rust/patch; format explained there.
+
+# ---------------------------------------------------------------- name, signing, build
+
+@@ Moonlight.xcodeproj/project.pbxproj x2
+				PRODUCT_BUNDLE_IDENTIFIER = io.traceone.port;
+				PRODUCT_NAME = "TracePort";
+====
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/libs/suara/libsuara.a",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = my.suara.app;
+				PRODUCT_NAME = "Suara";
+@end
+@@ Moonlight.xcodeproj/project.pbxproj x4
+				MARKETING_VERSION = 9.0.2;
+====
+				MARKETING_VERSION = 1.0;
+@end
+@@ Moonlight.xcodeproj/project.pbxproj x2
+				CODE_SIGN_ENTITLEMENTS = Limelight/TracePort.entitlements;
+
+====
+
+@end
+@@ Moonlight.xcodeproj/project.pbxproj
+		A1D0C4E1F00D0DC000000031 /* TPMicUplink.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D0C4E1F00D0DC000000032 /* TPMicUplink.m */; };
+====
+		A1D0C4E1F00D0DC000000031 /* TPMicUplink.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D0C4E1F00D0DC000000032 /* TPMicUplink.m */; };
+		50A2A00000000000000000A1 /* SuaraBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 50A2A00000000000000000A2 /* SuaraBridge.m */; };
+@end
+@@ Moonlight.xcodeproj/project.pbxproj
+		A1D0C4E1F00D0DC000000032 /* TPMicUplink.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = TPMicUplink.m; sourceTree = "<group>"; };
+====
+		A1D0C4E1F00D0DC000000032 /* TPMicUplink.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = TPMicUplink.m; sourceTree = "<group>"; };
+		50A2A00000000000000000A2 /* SuaraBridge.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = SuaraBridge.m; sourceTree = "<group>"; };
+		50A2A00000000000000000A3 /* SuaraBridge.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = SuaraBridge.h; sourceTree = "<group>"; };
+@end
+@@ Moonlight.xcodeproj/project.pbxproj
+				A1D0C4E1F00D0DC000000032 /* TPMicUplink.m */,
+====
+				A1D0C4E1F00D0DC000000032 /* TPMicUplink.m */,
+				50A2A00000000000000000A3 /* SuaraBridge.h */,
+				50A2A00000000000000000A2 /* SuaraBridge.m */,
+@end
+@@ Moonlight.xcodeproj/project.pbxproj
+				A1D0C4E1F00D0DC000000031 /* TPMicUplink.m in Sources */,
+====
+				A1D0C4E1F00D0DC000000031 /* TPMicUplink.m in Sources */,
+				50A2A00000000000000000A1 /* SuaraBridge.m in Sources */,
+@end
+
+@@ Limelight/Limelight-Info.plist x2
+Bluetooth access allows TracePort to connect
+====
+Bluetooth access allows Suara to connect
+@end
+@@ Limelight/Limelight-Info.plist
+TracePort uses the local network to find and connect to your computer.
+====
+Suara uses the local network to find and connect to your computer.
+@end
+@@ Limelight/Limelight-Info.plist
+TracePort sends your voice to the remote phone during calls you make or answer on it.
+====
+Suara sends your voice to your computer, as its microphone, while you are streaming from it.
+@end
+
+@@ Limelight/Network/DiscoveryManager.m
+@"TracePort only supports
+====
+@"Suara only supports
+@end
+@@ Limelight/ViewControllers/MainFrameViewController.m x3
+blocking TracePort.
+====
+blocking Suara.
+@end
+@@ Limelight/ViewControllers/MainFrameViewController.m
+@"If TracePort doesn't find
+====
+@"If Suara doesn't find
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m x2
+blocking TracePort.
+====
+blocking Suara.
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+Turn it on in Settings > TracePort.
+====
+Turn it on in Settings > Suara.
+@end
+
+# ---------------------------------------------------------------- microphone: hand the sound to Rust
+
+@@ Limelight/Input/TPMicUplink.h
+/// UDP port on the host; set before starting (default 48110).
+====
+/// When set, sound goes here as 48 kHz mono instead of to the host's port. Called on the
+/// microphone's own queue; set before starting.
+@property (atomic, copy, nullable) void (^pcmSink)(const int16_t *pcm, NSUInteger count);
+/// A host string without its port.
++ (NSString *)bareHost:(NSString *)host;
+/// UDP port on the host; set before starting (default 48110).
+@end
+@@ Limelight/Input/TPMicUplink.m
+                                                  sampleRate:kMicRate channels:1 interleaved:YES];
+====
+                                                  sampleRate:self.pcmSink ? 48000 : kMicRate channels:1 interleaved:YES];
+@end
+@@ Limelight/Input/TPMicUplink.m
+ceil(buffer.frameLength * kMicRate / buffer.format.sampleRate)
+====
+ceil(buffer.frameLength * _outFormat.sampleRate / buffer.format.sampleRate)
+@end
+@@ Limelight/Input/TPMicUplink.m
+    if (out.frameLength == 0) return;
+====
+    if (out.frameLength == 0) return;
+    void (^pcmSink)(const int16_t *, NSUInteger) = self.pcmSink;
+    if (pcmSink != nil) {
+        _seq++;                              // watchPackets takes this for "sound is flowing"
+        pcmSink(out.int16ChannelData[0], out.frameLength);
+        return;
+    }
+    if (_outFormat.sampleRate != kMicRate) return;      // the sink went away while stopping
+@end
+@@ Limelight/Input/TPMicUplink.m
+    BOOL portraitUI = UIScreen.mainScreen.bounds.size.height > UIScreen.mainScreen.bounds.size.width;
+    if (portraitUI) {
+====
+    BOOL portraitUI = UIScreen.mainScreen.bounds.size.height > UIScreen.mainScreen.bounds.size.width;
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        // nobody holds an iPad to the ear; leaning it must not black out the picture
+    } else if (portraitUI) {
+@end
+
+# ---------------------------------------------------------------- the stream manager can be stopped before it connects
+
+@@ Limelight/Stream/StreamManager.m
+    Connection* _connection;
+}
+====
+    Connection* _connection;
+    BOOL _stopped;              // main thread
+}
+@end
+@@ Limelight/Stream/StreamManager.m
+    dispatch_async(dispatch_get_main_queue(), ^{
+        VideoDecoderRenderer* renderer
+====
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // closed while the host was still answering
+        if (self->_stopped) return;
+        VideoDecoderRenderer* renderer
+@end
+@@ Limelight/Stream/StreamManager.m
+    [_connection terminate];
+====
+    [_connection terminate];
+    if (NSThread.isMainThread) {
+        _stopped = YES;
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_stopped = YES; });
+    }
+@end
+
+# ---------------------------------------------------------------- picture: nothing to draw on while in the background
+
+@@ Limelight/Stream/VideoDecoderRenderer.m
+    CADisplayLink* _displayLink;
+    BOOL framePacing;
+}
+====
+    CADisplayLink* _displayLink;
+    BOOL framePacing;
+    dispatch_source_t _drainTimer;
+    CFTimeInterval _lastLink;       // when the display link last fired
+    BOOL _drained;                  // frames were thrown away since
+    BOOL _waitingForIdr;
+}
+@end
+@@ Limelight/Stream/VideoDecoderRenderer.m
+    [self reinitializeDisplayLayer];
+    
+    return self;
+====
+    // A reconnect draws into the same view: the last connection's layer goes
+    for (CALayer *old in [_view.layer.sublayers copy]) {
+        if ([old isKindOfClass:[AVSampleBufferDisplayLayer class]]) [old removeFromSuperlayer];
+    }
+    [self reinitializeDisplayLayer];
+
+    return self;
+@end
+@@ Limelight/Stream/VideoDecoderRenderer.m
+    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+}
+====
+    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+
+    // With the app away and no Picture in Picture the display link stops, frames pile up, and the
+    // host is asked for a new keyframe each time the pile overflows. Take them away instead.
+    _lastLink = CACurrentMediaTime();
+    _drainTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(_drainTimer, DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+    __weak VideoDecoderRenderer *weakSelf = self;
+    dispatch_source_set_event_handler(_drainTimer, ^{ [weakSelf drainWhileAway]; });
+    dispatch_resume(_drainTimer);
+}
+
+- (void)drainWhileAway
+{
+    if (CACurrentMediaTime() - _lastLink < 0.25
+        || [UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
+        return;
+    }
+    VIDEO_FRAME_HANDLE handle;
+    PDECODE_UNIT du;
+    while (LiPollNextVideoFrame(&handle, &du)) {
+        LiCompleteVideoFrame(handle, DR_OK);
+        _drained = YES;
+    }
+}
+@end
+@@ Limelight/Stream/VideoDecoderRenderer.m
+    PDECODE_UNIT du;
+    
+    while (LiPollNextVideoFrame(&handle, &du)) {
+        LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
+====
+    PDECODE_UNIT du;
+
+    _lastLink = CACurrentMediaTime();
+    if (_drained) {
+        // Back on screen: the frames in between are gone, so start again from a whole picture
+        _drained = NO;
+        _waitingForIdr = YES;
+        LiRequestIdrFrame();
+    }
+
+    while (LiPollNextVideoFrame(&handle, &du)) {
+        if (_waitingForIdr && du->frameType != FRAME_TYPE_IDR) {
+            LiCompleteVideoFrame(handle, DR_OK);
+            continue;
+        }
+        _waitingForIdr = NO;
+        LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
+@end
+@@ Limelight/Stream/VideoDecoderRenderer.m
+    [_displayLink invalidate];
+====
+    [_displayLink invalidate];
+    if (_drainTimer != nil) {
+        dispatch_source_cancel(_drainTimer);
+        _drainTimer = nil;
+    }
+@end
+
+# ---------------------------------------------------------------- stream screen
+
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+#import "TPMicUplink.h"
+#endif
+====
+#import "TPMicUplink.h"
+#import "SuaraBridge.h"
+#endif
+#import "suara.h"
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    CGSize _keyboardSize;
+
+====
+    CGSize _keyboardSize;
+    // On until it is closed: a connection that drops is made again (keepTrying:)
+    BOOL _closed;
+    BOOL _everConnected;
+    uint32_t _reconnectAttempt;
+    NSTimer *_reconnectTimer;
+    UILabel *_reconnectLabel;
+
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    TPMicUplink *_micUplink;
+====
+    TPMicUplink *_micUplink;
+    SuaraBridge *_suara;                                 // the PC that takes the microphone and lists its monitors
+    BOOL _micStartedItself;                              // done once per stream; after that the button decides
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    // Only cleanup when we're being destroyed
+    if (parent == nil) {
+====
+    // Only cleanup when we're being destroyed
+    if (parent == nil) {
+        _closed = YES;
+        [_reconnectTimer invalidate];
+        _reconnectTimer = nil;
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+        _micUplink.onEar = nil;
+====
+        _micUplink.onEar = nil;
+        _micUplink.pcmSink = nil;
+        [_suara stop];
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+- (void) returnToMainFrame {
+====
+#pragma mark - On until it is closed
+
+/// The connection is gone. YES when it will be made again: the caller then shows no error.
+/// Any thread.
+- (BOOL)keepTrying:(NSString *)why {
+    if (_closed) return YES;
+    if (!_everConnected) return NO;     // never worked: say what is wrong instead
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_closed || self->_reconnectTimer != nil) return;
+        uint32_t ms = suara_reconnect_delay_ms(self->_reconnectAttempt++);
+        Log(LOG_I, @"Connection lost (%@); connecting again in %u ms", why, ms);
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        [self showReconnecting:YES];
+        self->_reconnectTimer = [NSTimer scheduledTimerWithTimeInterval:ms / 1000.0 target:self
+                                                               selector:@selector(reconnectNow) userInfo:nil repeats:NO];
+    });
+    return YES;
+}
+
+- (void)reconnectNow {
+    [_reconnectTimer invalidate];
+    _reconnectTimer = nil;
+    if (_closed) return;
+    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+                                            renderView:_streamView
+                                   connectionCallbacks:self];
+    [[[NSOperationQueue alloc] init] addOperation:_streamMan];
+}
+
+- (void)showReconnecting:(BOOL)show {
+    if (!show) {
+        [_reconnectLabel removeFromSuperview];
+        _reconnectLabel = nil;
+        return;
+    }
+    if (_reconnectLabel != nil) return;
+    UILabel *label = [[UILabel alloc] init];
+    label.text = @"Reconnecting…  Swipe from the left edge to close.";
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.layer.cornerRadius = 12;
+    label.clipsToBounds = YES;
+    [label sizeToFit];
+    label.bounds = CGRectInset(label.bounds, -16, -10);
+    label.center = CGPointMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds));
+    label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin
+                           | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    [self.view addSubview:label];
+    _reconnectLabel = label;
+}
+
+- (void) returnToMainFrame {
+    _closed = YES;
+    [_reconnectTimer invalidate];
+    _reconnectTimer = nil;
+
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    if (_inactivityTimer != nil) {
+        [_inactivityTimer invalidate];
+    }
+    if ([VideoDecoderRenderer pictureInPicturePossible] || [VideoDecoderRenderer pictureInPictureActive]) {
+        // Leaving for another app shrinks the stream into Picture in Picture; nothing to end
+        _inactivityTimer = nil;
+        return;
+    }
+    
+#if !TARGET_OS_TV
+    // Terminate the stream if the app is inactive for 60 seconds
+    Log(LOG_I, @"Starting inactivity termination timer");
+    _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
+                                                      target:self
+                                                    selector:@selector(inactiveTimerExpired:)
+                                                    userInfo:nil
+                                                     repeats:NO];
+#endif
+}
+
+- (void)backgroundCheck:(NSTimer *)timer {
+#if !TARGET_OS_TV
+    BOOL inCall = (_gatewayCallState != nil && ![_gatewayCallState isEqualToString:@"idle"]) || _micUplink.running;
+#else
+    BOOL inCall = NO;
+#endif
+    if ([VideoDecoderRenderer pictureInPictureActive] || inCall) {
+        return;
+    }
+    Log(LOG_I, @"In the background with no Picture in Picture and no call; ending the stream");
+    [timer invalidate];
+    _inactivityTimer = nil;
+    [self returnToMainFrame];
+}
+
+- (void)inactiveTimerExpired:(NSTimer*)timer {
+    Log(LOG_I, @"Terminating stream after inactivity");
+
+    [self returnToMainFrame];
+    
+    _inactivityTimer = nil;
+}
+====
+    // Nothing to end: the stream is on until it is closed
+}
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+        _inactivityTimer = nil;
+    }
+}
+
+// This fires when the home button is pressed
+====
+        _inactivityTimer = nil;
+    }
+    if (_reconnectTimer != nil) {
+        // The connection was lost while the app was away: do not sit out the wait
+        _reconnectAttempt = 0;
+        [self reconnectNow];
+    }
+#if !TARGET_OS_TV
+    [self suaraChanged];                // the microphone can only be started on screen
+#endif
+}
+
+// This fires when the home button is pressed
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    if ([VideoDecoderRenderer pictureInPicturePossible] || [VideoDecoderRenderer pictureInPictureActive]) {
+        // Picture in Picture keeps the stream (and the connection) going while the app is away.
+        // Locking the screen lands here too, with no Picture in Picture: check every minute and
+        // end the stream unless it is on screen or a call is going on (11-01: a locked phone
+        // kept streaming for 6 hours, asking for a keyframe every few seconds).
+        Log(LOG_I, @"Backgrounded with Picture in Picture possible; keeping the stream while it is in use (iOS audio buffer %.1f ms)",
+            [AVAudioSession sharedInstance].IOBufferDuration * 1000);
+        if (_inactivityTimer != nil) {
+            [_inactivityTimer invalidate];
+        }
+        _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
+                                                            target:self
+                                                          selector:@selector(backgroundCheck:)
+                                                          userInfo:nil
+                                                           repeats:YES];
+        return;
+    }
+    Log(LOG_I, @"Terminating stream immediately for backgrounding");
+
+    if (_inactivityTimer != nil) {
+        [_inactivityTimer invalidate];
+        _inactivityTimer = nil;
+    }
+    
+    [self returnToMainFrame];
+}
+====
+    // The stream's sound keeps the app running, so the connection stays up, with or without
+    // Picture in Picture. VideoDecoderRenderer throws the picture away while nobody can see it.
+    Log(LOG_I, @"In the background; the stream stays on");
+}
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+#if !TARGET_OS_TV
+    // Not during a call: the stream is the call's sound and its microphone. On 2026-12-13 the small
+    // picture went away twice within two seconds of appearing (22:46:33, 23:00:49), the second time
+    // in the middle of a call, which went on at home with nobody able to hear or speak. The check
+    // that runs every minute in the background (backgroundCheck:) ends the stream once the call is
+    // over.
+    if ((_gatewayCallState != nil && ![_gatewayCallState isEqualToString:@"idle"]) || _micUplink.running) {
+        Log(LOG_I, @"Picture in Picture closed while away, during a call; keeping the stream for its sound and microphone");
+        return;
+    }
+#endif
+    Log(LOG_I, @"Picture in Picture closed while away; ending the stream");
+    [self returnToMainFrame];
+}
+====
+    Log(LOG_I, @"Picture in Picture closed while away; the stream stays on");
+}
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+#if !TARGET_OS_TV
+- (void)showMicButton {
+====
+#if !TARGET_OS_TV
+#pragma mark - The PC's microphone and monitors
+
+/// Once per stream; a reconnect finds it running. A phone host has its gateway for this.
+- (void)startSuara {
+    if (_phoneHost || _suara != nil) return;
+    _suara = [[SuaraBridge alloc] initWithOwner:self
+                                           host:[TPMicUplink bareHost:_streamConfig.host]
+                                         hostId:_streamConfig.hostUuid ?: _streamConfig.host];
+    __weak StreamFrameViewController *weakSelf = self;
+    _suara.changed = ^{ [weakSelf suaraChanged]; };
+    [self.view addSubview:_suara.monitorButton];
+    [self placeMicButton];
+    [_suara start];
+}
+
+/// The PC answered or went quiet, or the app came back on screen.
+- (void)suaraChanged {
+    if (_suara == nil) return;
+    [self updateMicButton];
+    if (_suara.linked && !_micStartedItself && SuaraBridge.micStartsWithStream && !_micUplink.running
+        && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+        _micStartedItself = YES;
+        Log(LOG_I, @"Mic uplink: on with the stream");
+        [self setMic:YES quietly:YES];
+    }
+}
+
+- (void)showMicButton {
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    _micButton.center = c;
+====
+    _micButton.center = c;
+    // The monitor switcher sits under the microphone, or over it when there is no room below
+    CGFloat step = _micButton.bounds.size.height + 14;
+    _suara.monitorButton.center = CGPointMake(c.x, c.y + step <= CGRectGetMaxY(area) ? c.y + step : c.y - step);
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    _micButton.backgroundColor = on ? [UIColor systemRedColor]
+====
+    BOOL unheard = on && _suara != nil && !_suara.linked;       // on, but the PC is not answering
+    _micButton.backgroundColor = unheard ? [UIColor systemOrangeColor]
+                               : on ? [UIColor systemRedColor]
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    _micButton.accessibilityValue = on ? @"On" : @"Off";
+====
+    _micButton.accessibilityValue = unheard ? @"On, PC not answering" : on ? @"On" : @"Off";
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    BOOL on = !_micUplink.running;
+====
+    BOOL on = !_micUplink.running;
+    if (on && _suara != nil && !_suara.paired) {
+        [_suara askForCode];
+        return;
+    }
+    _micStartedItself = YES;             // from here on it is the owner's choice
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+                self->_micUplink.micPort = [TPMicUplink portForHttpsPort:self.streamConfig.httpsPort];
+====
+                self->_micUplink.micPort = [TPMicUplink portForHttpsPort:self.streamConfig.httpsPort];
+                SuaraBridge *suara = self->_suara;
+                self->_micUplink.pcmSink = suara == nil ? nil : ^(const int16_t *pcm, NSUInteger count) {
+                    [suara pushPCM:pcm count:count];
+                };
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Leave the spinner spinning until it's obscured by
+====
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_everConnected = YES;
+        self->_reconnectAttempt = 0;
+        [self showReconnecting:NO];
+        [UIApplication sharedApplication].idleTimerDisabled = !self->_closed;
+
+        // Leave the spinner spinning until it's obscured by
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+        [self showMicButton];
+#endif
+====
+        [self showMicButton];
+        [self startSuara];
+#endif
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+        if (self->_settings.statsOverlay) {
+            self->_statsUpdateTimer
+====
+        if (self->_settings.statsOverlay) {
+            [self->_statsUpdateTimer invalidate];
+            self->_statsUpdateTimer
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    Log(LOG_I, @"Connection terminated: %d", errorCode);
+
+====
+    Log(LOG_I, @"Connection terminated: %d", errorCode);
+
+    // Not when the PC ended the stream itself, nor when trying again would meet the same wall
+    if (errorCode != ML_ERROR_GRACEFUL_TERMINATION && errorCode != ML_ERROR_PROTECTED_CONTENT
+        && errorCode != ML_ERROR_FRAME_CONVERSION
+        && [self keepTrying:[NSString stringWithFormat:@"error %d", errorCode]]) {
+        [_streamMan stopStream];
+        return;
+    }
+
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
+
+====
+    Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
+
+    if ([self keepTrying:[NSString stringWithFormat:@"%s failed: %d", stageName, errorCode]]) {
+        [_streamMan stopStream];
+        return;
+    }
+
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    Log(LOG_I, @"Launch failed: %@", message);
+
+====
+    Log(LOG_I, @"Launch failed: %@", message);
+
+    if (![message isEqualToString:@"Device not paired to PC"] && [self keepTrying:message]) {
+        return;
+    }
+
+@end
+
+# ---------------------------------------------------------------- the ⋯ menu
+
+@@ Limelight/Input/KeyBarView.m
+    [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                      options:UIMenuOptionsDisplayInline children:@[sound, mic]]];
+====
+    UIAction *micAuto =
+        [UIAction actionWithTitle:@"Mic Starts with Stream"
+                            image:[UIImage systemImageNamed:@"mic.badge.plus"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *sender) {
+        SuaraBridge.micStartsWithStream = !SuaraBridge.micStartsWithStream;
+        [weakSelf refreshSettingsMenu];
+    }];
+    micAuto.state = SuaraBridge.micStartsWithStream ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                      options:UIMenuOptionsDisplayInline children:@[sound, mic, micAuto]]];
+@end
+@@ Limelight/Input/KeyBarView.m
+#import "KeyBarView.h"
+====
+#import "KeyBarView.h"
+#import "SuaraBridge.h"
+@end
