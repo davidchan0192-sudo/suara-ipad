@@ -1,5 +1,5 @@
 //! The PC side, without sockets: bytes in, replies out.
-use crate::crypto::{random, Dir, Opener, Replay, Sealer};
+use crate::crypto::{other_code, random, Dir, Opener, Replay, Sealer};
 use crate::msg::{Monitor, Msg, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -30,6 +30,8 @@ pub struct Out {
     pub audio: Option<(u32, Vec<i16>)>,
     pub joined: bool,
     pub left: bool,
+    /// Someone is trying with a different pairing code.
+    pub other_code: bool,
 }
 
 impl Server {
@@ -50,9 +52,14 @@ impl Server {
         gone
     }
 
-    pub fn packet(&mut self, bytes: &[u8], from: SocketAddr, now: Instant, monitors: &[Monitor]) -> Out {
+    /// `trouble`: why programs here cannot hear the iPad; empty when they can.
+    pub fn packet(&mut self, bytes: &[u8], from: SocketAddr, now: Instant, monitors: &[Monitor], trouble: &str) -> Out {
         let mut out = Out::default();
-        let Some(o) = self.open.open(bytes) else { return out };
+        let Some(o) = self.open.open(bytes) else {
+            out.reply = other_code(bytes);
+            out.other_code = out.reply.is_some();
+            return out;
+        };
         let Some(msg) = Msg::decode(&o.plain) else { return out };
         let token = match msg {
             Msg::Hello { name } => {
@@ -61,7 +68,12 @@ impl Server {
                 let token = same.unwrap_or_else(random);
                 self.waiting =
                     Some(Peer { token, session: o.session, addr: from, name, seen: now, replay: Replay::default() });
-                let w = Msg::Welcome { token, reply_to: o.session, monitors: monitors.to_vec() };
+                let w = Msg::Welcome {
+                    token,
+                    reply_to: o.session,
+                    monitors: monitors.to_vec(),
+                    trouble: trouble.to_string(),
+                };
                 out.reply = Some(self.seal.seal(&w.encode()));
                 return out;
             }
@@ -84,7 +96,8 @@ impl Server {
         match msg {
             Msg::Audio { seq, pcm, .. } => out.audio = Some((seq, pcm)),
             Msg::Ping { .. } => {
-                out.reply = Some(self.seal.seal(&Msg::Status { token, monitors: monitors.to_vec() }.encode()))
+                let s = Msg::Status { token, monitors: monitors.to_vec(), trouble: trouble.to_string() };
+                out.reply = Some(self.seal.seal(&s.encode()))
             }
             Msg::Bye { .. } => {
                 self.active = None;

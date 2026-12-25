@@ -16,15 +16,19 @@ pub struct Monitor {
 pub enum Msg {
     Hello { name: String },
     /// `reply_to` is the session of the Hello it answers, so an old Welcome is worthless.
-    Welcome { token: Token, reply_to: [u8; 16], monitors: Vec<Monitor> },
+    /// `trouble` says in plain words why programs on the PC cannot hear the iPad; empty when they can.
+    Welcome { token: Token, reply_to: [u8; 16], monitors: Vec<Monitor>, trouble: String },
     Audio { token: Token, seq: u32, pcm: Vec<i16> },
     Ping { token: Token },
-    Status { token: Token, monitors: Vec<Monitor> },
+    Status { token: Token, monitors: Vec<Monitor>, trouble: String },
     Bye { token: Token },
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    let mut n = s.len().min(60);
+const NAME: usize = 60;
+const TROUBLE: usize = 250;
+
+fn put_str(out: &mut Vec<u8>, s: &str, max: usize) {
+    let mut n = s.len().min(max);
     while !s.is_char_boundary(n) {
         n -= 1;
     }
@@ -40,7 +44,7 @@ fn put_monitors(out: &mut Vec<u8>, m: &[Monitor]) {
         out.extend_from_slice(&m.width.to_le_bytes());
         out.extend_from_slice(&m.height.to_le_bytes());
         out.push(m.primary as u8);
-        put_str(out, &m.name);
+        put_str(out, &m.name, NAME);
     }
 }
 
@@ -90,13 +94,14 @@ impl Msg {
         match self {
             Msg::Hello { name } => {
                 o.push(1);
-                put_str(&mut o, name);
+                put_str(&mut o, name, NAME);
             }
-            Msg::Welcome { token, reply_to, monitors } => {
+            Msg::Welcome { token, reply_to, monitors, trouble } => {
                 o.push(2);
                 o.extend_from_slice(token);
                 o.extend_from_slice(reply_to);
                 put_monitors(&mut o, monitors);
+                put_str(&mut o, trouble, TROUBLE);
             }
             Msg::Audio { token, seq, pcm } => {
                 o.push(3);
@@ -110,10 +115,11 @@ impl Msg {
                 o.push(4);
                 o.extend_from_slice(token);
             }
-            Msg::Status { token, monitors } => {
+            Msg::Status { token, monitors, trouble } => {
                 o.push(5);
                 o.extend_from_slice(token);
                 put_monitors(&mut o, monitors);
+                put_str(&mut o, trouble, TROUBLE);
             }
             Msg::Bye { token } => {
                 o.push(6);
@@ -127,14 +133,20 @@ impl Msg {
         let mut r = Reader(b);
         Some(match r.u8()? {
             1 => Msg::Hello { name: r.str()? },
-            2 => Msg::Welcome { token: r.id()?, reply_to: r.id()?, monitors: r.monitors()? },
+            // Suara 1.0 on the PC sends no trouble at the end
+            2 => Msg::Welcome {
+                token: r.id()?,
+                reply_to: r.id()?,
+                monitors: r.monitors()?,
+                trouble: r.str().unwrap_or_default(),
+            },
             3 => {
                 let (token, seq) = (r.id()?, r.u32()?);
                 let raw = r.take(FRAME * 2)?;
                 Msg::Audio { token, seq, pcm: raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect() }
             }
             4 => Msg::Ping { token: r.id()? },
-            5 => Msg::Status { token: r.id()?, monitors: r.monitors()? },
+            5 => Msg::Status { token: r.id()?, monitors: r.monitors()?, trouble: r.str().unwrap_or_default() },
             6 => Msg::Bye { token: r.id()? },
             _ => return None,
         })
@@ -153,17 +165,29 @@ mod tests {
         ];
         for msg in [
             Msg::Hello { name: "iPad".into() },
-            Msg::Welcome { token: [1; 16], reply_to: [2; 16], monitors: m.clone() },
+            Msg::Welcome { token: [1; 16], reply_to: [2; 16], monitors: m.clone(), trouble: String::new() },
             Msg::Audio { token: [3; 16], seq: 9, pcm: (0..FRAME as i16).collect() },
             Msg::Ping { token: [4; 16] },
-            Msg::Status { token: [5; 16], monitors: m },
+            Msg::Status { token: [5; 16], monitors: m, trouble: "Restart the PC.".into() },
             Msg::Bye { token: [6; 16] },
         ] {
             let b = msg.encode();
             assert_eq!(Msg::decode(&b), Some(msg));
             for n in 0..b.len() {
-                assert_eq!(Msg::decode(&b[..n]), None);
+                match Msg::decode(&b[..n]) {
+                    None => {}
+                    // the shape Suara 1.0 sends
+                    Some(Msg::Welcome { trouble, .. } | Msg::Status { trouble, .. }) if trouble.is_empty() => {}
+                    odd => panic!("cut at {n}: {odd:?}"),
+                }
             }
         }
+    }
+
+    #[test]
+    fn the_longest_message_fits_in_one_packet() {
+        let m = Monitor { name: "x".repeat(99), ..Default::default() };
+        let w = Msg::Welcome { token: [0; 16], reply_to: [0; 16], monitors: vec![m; 30], trouble: "y".repeat(999) };
+        assert!(w.encode().len() + crate::crypto::HEADER + 16 <= 1232); // IPv6 over Tailscale
     }
 }

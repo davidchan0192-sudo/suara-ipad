@@ -87,6 +87,18 @@ impl Sealer {
     }
 }
 
+/// The PC's answer to a packet sealed with another pairing code: "Suara is here", nothing more.
+/// It repeats the packet's session, so only whoever sent the packet can tell it is meant for them.
+const OTHER_CODE: &[u8; 4] = b"SUA0";
+
+pub fn other_code(packet: &[u8]) -> Option<Vec<u8>> {
+    (packet.len() >= HEADER + 16 && &packet[..4] == MAGIC).then(|| [&OTHER_CODE[..], &packet[4..20]].concat())
+}
+
+pub fn is_other_code(packet: &[u8], session: &[u8; 16]) -> bool {
+    packet.len() == 20 && &packet[..4] == OTHER_CODE && &packet[4..] == session
+}
+
 pub struct Opened {
     pub session: [u8; 16],
     pub counter: u64,
@@ -165,6 +177,16 @@ mod tests {
         for n in 0..60 {
             assert!(Opener::new(&a, Dir::ToPc).open(&vec![0x53; n]).is_none());
         }
+    }
+
+    #[test]
+    fn another_code_is_answered_without_giving_anything_away() {
+        let mut s = Sealer::new(&new_code(), Dir::ToPc);
+        let p = s.seal(b"hello");
+        let a = other_code(&p).unwrap();
+        assert!(a.len() < p.len() && is_other_code(&a, &s.session) && !is_other_code(&a, &random()));
+        assert!(other_code(&p[..30]).is_none() && other_code(b"TPM1 something else entirely, long enough").is_none());
+        assert!(other_code(&a).is_none()); // two PCs cannot be made to answer each other
     }
 
     #[test]

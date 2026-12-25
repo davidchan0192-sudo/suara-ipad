@@ -1,5 +1,5 @@
 //! The iPad side: says hello, keeps the link alive, sends the microphone, learns the monitors.
-use crate::crypto::{Dir, Opener, Sealer};
+use crate::crypto::{is_other_code, Dir, Opener, Sealer};
 use crate::msg::{Monitor, Msg, Token};
 use crate::FRAME;
 use std::net::{ToSocketAddrs, UdpSocket};
@@ -11,6 +11,24 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(200);
 const PING: Duration = Duration::from_secs(1);
 const SILENT: Duration = Duration::from_secs(5);
+/// How long to look for the PC before saying that it does not answer.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+/// Where things stand, for telling the owner what is missing.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
+#[repr(u32)]
+pub enum State {
+    /// Too early to say.
+    Looking = 0,
+    /// Suara is not open on the PC, or something keeps the packets out.
+    NoAnswer = 1,
+    /// Suara is open there, but has another pairing code.
+    OtherCode = 2,
+    /// Connected, but programs on the PC cannot hear the iPad; `trouble` says why.
+    Trouble = 3,
+    /// Programs on the PC can hear the iPad.
+    Ready = 4,
+}
 
 struct Link {
     seal: Sealer,
@@ -29,12 +47,18 @@ impl Link {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct News {
+    state: State,
+    monitors: Vec<Monitor>,
+    trouble: String,
+}
+
 struct Shared {
     link: Mutex<Link>,
-    monitors: Mutex<Vec<Monitor>>,
-    /// Goes up whenever the monitor list changes, so the app redraws only then.
+    news: Mutex<News>,
+    /// Goes up whenever `news` changes, so the app redraws only then.
     revision: AtomicU32,
-    connected: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -53,9 +77,8 @@ impl Client {
                 seq: 0,
                 pending: Vec::with_capacity(FRAME * 2),
             }),
-            monitors: Mutex::new(Vec::new()),
+            news: Mutex::new(News { state: State::Looking, monitors: Vec::new(), trouble: String::new() }),
             revision: AtomicU32::new(0),
-            connected: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         let (s, host, code, name) = (shared.clone(), host.to_string(), code.to_string(), name.to_string());
@@ -79,14 +102,23 @@ impl Client {
         }
     }
 
+    pub fn state(&self) -> State {
+        self.shared.news.lock().unwrap().state
+    }
+    /// The PC is answering, whether or not it can use the sound.
     pub fn connected(&self) -> bool {
-        self.shared.connected.load(Ordering::Relaxed)
+        self.state() >= State::Trouble
+    }
+    /// What the PC says is wrong, in words for its owner. Empty unless the state is `Trouble`.
+    pub fn trouble(&self) -> String {
+        self.shared.news.lock().unwrap().trouble.clone()
     }
     pub fn revision(&self) -> u32 {
         self.shared.revision.load(Ordering::Relaxed)
     }
+    /// Kept while the link is down: Sunshine does the switching, and it is still there.
     pub fn monitors(&self) -> Vec<Monitor> {
-        self.shared.monitors.lock().unwrap().clone()
+        self.shared.news.lock().unwrap().monitors.clone()
     }
 }
 
@@ -132,9 +164,13 @@ fn run(sh: &Shared, host: &str, port: u16, code: &str, name: &str) {
     let opener = Opener::new(code, Dir::ToPad);
     let mut rx: Option<UdpSocket> = None;
     let mut last_sent = Instant::now() - PING;
-    let mut last_heard = Instant::now();
+    let mut opened = Instant::now();
     let mut pc: Option<([u8; 16], u64)> = None; // its session and newest counter
     let mut buf = [0u8; 2048];
+    let started = Instant::now();
+    let mut heard: Option<Instant> = None; // the PC, with our code
+    let mut stranger: Option<Instant> = None; // a PC with another code
+    let mut news = sh.news.lock().unwrap().clone();
 
     while !sh.stop.load(Ordering::Relaxed) {
         if rx.is_none() {
@@ -148,11 +184,7 @@ fn run(sh: &Shared, host: &str, port: u16, code: &str, name: &str) {
             drop(l);
             rx = s;
             pc = None;
-            last_heard = Instant::now();
-            if rx.is_none() {
-                std::thread::sleep(PING);
-                continue;
-            }
+            opened = Instant::now();
         }
         if last_sent.elapsed() >= PING {
             last_sent = Instant::now();
@@ -163,46 +195,69 @@ fn run(sh: &Shared, host: &str, port: u16, code: &str, name: &str) {
             };
             l.send(&msg);
         }
-        if let Ok(n) = rx.as_ref().unwrap().recv(&mut buf) {
+        // Without a socket (no network, name not found) this is a pause before the next try.
+        let got = match &rx {
+            Some(s) => s.recv(&mut buf).ok(),
+            None => {
+                std::thread::sleep(TICK);
+                None
+            }
+        };
+        if let Some(n) = got {
             if let Some(o) = opener.open(&buf[..n]) {
-                let mut news = None;
+                let mut said = None;
                 match Msg::decode(&o.plain) {
-                    Some(Msg::Welcome { token, reply_to, monitors }) => {
+                    Some(Msg::Welcome { token, reply_to, monitors, trouble }) => {
                         let mut l = sh.link.lock().unwrap();
                         if reply_to == l.seal.session && l.token.is_none() {
                             l.token = Some(token);
                             l.send(&Msg::Ping { token }); // proves to the PC that this is live
                             pc = Some((o.session, o.counter));
-                            news = Some(monitors);
+                            said = Some((monitors, trouble));
                         }
                     }
-                    Some(Msg::Status { token, monitors }) => {
+                    Some(Msg::Status { token, monitors, trouble }) => {
                         let newer = pc.is_some_and(|(s, c)| s == o.session && o.counter > c);
                         if newer && sh.link.lock().unwrap().token == Some(token) {
                             pc = Some((o.session, o.counter));
-                            news = Some(monitors);
+                            said = Some((monitors, trouble));
                         }
                     }
                     _ => {}
                 }
-                if let Some(m) = news {
-                    last_heard = Instant::now();
-                    let was = sh.connected.swap(true, Ordering::Relaxed);
-                    let mut cur = sh.monitors.lock().unwrap();
-                    if !was || *cur != m {
-                        *cur = m;
-                        sh.revision.fetch_add(1, Ordering::Relaxed);
-                    }
+                if let Some(said) = said {
+                    heard = Some(Instant::now());
+                    (news.monitors, news.trouble) = said;
                 }
+            } else if is_other_code(&buf[..n], &sh.link.lock().unwrap().seal.session) {
+                stranger = Some(Instant::now());
             }
-        } else if !sh.connected.load(Ordering::Relaxed) {
+        } else if heard.is_none() {
             // On Windows and iOS a closed port makes recv fail at once instead of timing out.
             std::thread::sleep(Duration::from_millis(20));
         }
-        if last_heard.elapsed() > SILENT {
-            if sh.connected.swap(false, Ordering::Relaxed) {
-                sh.revision.fetch_add(1, Ordering::Relaxed);
-            }
+
+        let recent = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() <= SILENT);
+        if heard.is_some() && !recent(heard) {
+            heard = None;
+            news.trouble.clear();
+        }
+        news.state = if heard.is_some() {
+            if news.trouble.is_empty() { State::Ready } else { State::Trouble }
+        } else if recent(stranger) {
+            State::OtherCode
+        } else if started.elapsed() < PATIENCE {
+            State::Looking
+        } else {
+            State::NoAnswer
+        };
+        let mut shown = sh.news.lock().unwrap();
+        if *shown != news {
+            *shown = news.clone();
+            sh.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(shown);
+        if heard.is_none() && opened.elapsed() > SILENT {
             rx = None;
         }
     }
