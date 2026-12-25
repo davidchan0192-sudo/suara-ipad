@@ -3,7 +3,7 @@ use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use suara_core::{client::Client, crypto, jitter::Jitter, msg::Monitor, server::Server, FRAME};
+use suara_core::{client::{Client, State}, crypto, jitter::Jitter, msg::Monitor, server::Server, FRAME};
 
 struct Pc {
     stop: Arc<AtomicBool>,
@@ -11,6 +11,7 @@ struct Pc {
     jitter: Arc<Mutex<Jitter>>,
     log: Arc<Mutex<Vec<&'static str>>>,
     monitors: Arc<Mutex<Vec<Monitor>>>,
+    trouble: Arc<Mutex<String>>,
     seen: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -18,9 +19,9 @@ fn pc(code: &str, port: u16) -> Pc {
     let s = UdpSocket::bind(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     let port = s.local_addr().unwrap().port();
-    let p = Pc { stop: Default::default(), port, jitter: Default::default(), log: Default::default(), monitors: Default::default(), seen: Default::default() };
-    let (stop, j, log, mons, seen, mut srv) =
-        (p.stop.clone(), p.jitter.clone(), p.log.clone(), p.monitors.clone(), p.seen.clone(), Server::new(code));
+    let p = Pc { stop: Default::default(), port, jitter: Default::default(), log: Default::default(), monitors: Default::default(), trouble: Default::default(), seen: Default::default() };
+    let (stop, j, log, mons, trouble, seen, mut srv) =
+        (p.stop.clone(), p.jitter.clone(), p.log.clone(), p.monitors.clone(), p.trouble.clone(), p.seen.clone(), Server::new(code));
     std::thread::spawn(move || {
         let mut b = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
@@ -29,7 +30,7 @@ fn pc(code: &str, port: u16) -> Pc {
             }
             let Ok((n, from)) = s.recv_from(&mut b) else { continue };
             seen.lock().unwrap().push(b[..n].to_vec());
-            let o = srv.packet(&b[..n], from, Instant::now(), &mons.lock().unwrap());
+            let o = srv.packet(&b[..n], from, Instant::now(), &mons.lock().unwrap(), &trouble.lock().unwrap());
             if o.joined { log.lock().unwrap().push("joined") }
             if o.left { log.lock().unwrap().push("left") }
             if let Some(r) = o.reply { let _ = s.send_to(&r, from); }
@@ -79,8 +80,9 @@ fn wrong_code_never_connects_and_recordings_are_useless() {
     let code = crypto::new_code();
     let p = pc(&code, 0);
     let bad = Client::start("127.0.0.1", p.port, &crypto::new_code(), "stranger");
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(!bad.connected());
+    until("being told that the code is another one", 3, || bad.state() == State::OtherCode);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(bad.state(), State::OtherCode);
     drop(bad);
     assert!(p.log.lock().unwrap().is_empty());
     let c = Client::start("127.0.0.1", p.port, &code, "iPad");
@@ -98,13 +100,38 @@ fn wrong_code_never_connects_and_recordings_are_useless() {
 }
 
 #[test]
+fn says_what_the_pc_is_missing() {
+    let code = crypto::new_code();
+    let p = pc(&code, 0);
+    let why = "This PC has no virtual microphone.";
+    *p.trouble.lock().unwrap() = why.into();
+    let c = Client::start("127.0.0.1", p.port, &code, "iPad");
+    until("the trouble", 3, || c.state() == State::Trouble);
+    assert!(c.connected() && c.trouble() == why);
+    p.trouble.lock().unwrap().clear(); // VB-CABLE was installed
+    until("all clear", 3, || c.state() == State::Ready);
+    assert_eq!(c.trouble(), "");
+    p.stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn says_when_nobody_answers() {
+    let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(); // free again at once
+    let c = Client::start("127.0.0.1", port, &crypto::new_code(), "iPad");
+    let nowhere = Client::start("no-such-pc.invalid", port, &crypto::new_code(), "iPad");
+    assert_eq!(c.state(), State::Looking);
+    until("giving up on silence", 7, || c.state() == State::NoAnswer);
+    until("giving up on a name nobody knows", 40, || nowhere.state() == State::NoAnswer);
+}
+
+#[test]
 fn comes_back_after_the_pc_program_restarts() {
     let code = crypto::new_code();
     let p = pc(&code, 0);
     let c = Client::start("127.0.0.1", p.port, &code, "iPad");
     until("connection", 3, || c.connected());
     p.stop.store(true, Ordering::Relaxed);
-    until("noticing", 8, || !c.connected());
+    until("noticing", 8, || c.state() == State::NoAnswer);
     let q = pc(&code, p.port);
     until("reconnection", 8, || c.connected());
     c.push(&[1; FRAME * 4]);
