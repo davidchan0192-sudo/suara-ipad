@@ -15,19 +15,25 @@ NS_ASSUME_NONNULL_BEGIN
 /// Whether the microphone goes on by itself when a stream starts. On unless turned off.
 @property (class, nonatomic) BOOL micStartsWithStream;
 
-- (instancetype)initWithOwner:(UIViewController *)owner host:(NSString *)host hostId:(NSString *)hostId;
+/// `name` is what the host list calls the PC.
+- (instancetype)initWithOwner:(UIViewController *)owner host:(NSString *)host hostId:(NSString *)hostId name:(nullable NSString *)name;
 
-/// Starts looking for the PC. The first time for a PC, asks for its pairing code.
+/// Looks for Suara on the PC until stopped. Once it is found, asks for its pairing code if need be.
 - (void)start;
 - (void)stop;
-/// Asks for the code even if the owner said "Not Now" before.
-- (void)askForCode;
 
-@property (nonatomic, readonly) BOOL paired;
-/// The PC is answering.
+/// Programs on the PC can hear this iPad.
+@property (nonatomic, readonly) BOOL ready;
+/// Suara on the PC is answering, whether or not the PC can use the sound.
 @property (nonatomic, readonly) BOOL linked;
-/// Called on the main thread when the link or the PC's monitors change.
+/// One line on what keeps the PC from hearing this iPad. Nil when nothing does, or too early to say.
+@property (nonatomic, readonly, nullable) NSString *missing;
+/// Called on the main thread when any of these, or the PC's monitors, change.
 @property (nonatomic, copy, nullable) void (^changed)(void);
+
+/// Says what is missing and what to do about it, or asks for the pairing code when that is all.
+/// `title` and `action` make one more button; without a title there is none.
+- (void)explainWithButton:(nullable NSString *)title action:(void (^)(void))action;
 
 /// 48 kHz mono. Any thread.
 - (void)pushPCM:(const int16_t *)pcm count:(NSUInteger)count;

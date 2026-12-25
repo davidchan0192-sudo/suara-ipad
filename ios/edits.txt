@@ -16,7 +16,7 @@
 @@ Moonlight.xcodeproj/project.pbxproj x4
 				MARKETING_VERSION = 9.0.2;
 ====
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1;
 @end
 @@ Moonlight.xcodeproj/project.pbxproj x2
 				CODE_SIGN_ENTITLEMENTS = Limelight/TracePort.entitlements;
@@ -91,6 +91,108 @@ blocking Suara.
 Turn it on in Settings > TracePort.
 ====
 Turn it on in Settings > Suara.
+@end
+
+# ---------------------------------------------------------------- a PC called a phone is still a PC
+
+# TracePort can also drive a phone, through a gateway of its own. A PC marked as one loses its keys,
+# its keypad and the microphone, so here the mark only counts once such a gateway has answered.
+
+@@ Limelight/Database/DataManager.h
++ (NSString*) nameForTargetType:(TPTargetType)type;
+====
++ (NSString*) nameForTargetType:(TPTargetType)type;
+
+/// Called a phone, but no TracePort gateway has answered there yet: until then it counts as a PC.
++ (BOOL) awaitsGatewayForHost:(NSString*)uuid;
++ (void) gatewayAnsweredForHost:(NSString*)uuid;
+@end
+@@ Limelight/Database/DataManager.m
++ (TPTargetType) targetTypeForHost:(NSString*)uuid {
+    NSNumber* stored = [self entryForHost:uuid][kTargetTypeKey];
+    if (stored != nil) {
+        return (TPTargetType)stored.integerValue;
+    }
+====
+static NSString* const kGatewayKey = @"suara.gateway.";
+
++ (BOOL) awaitsGatewayForHost:(NSString*)uuid {
+    NSNumber* stored = [self entryForHost:uuid][kTargetTypeKey];
+    return stored != nil && stored.integerValue == TPTargetPhone
+        && ![[NSUserDefaults standardUserDefaults] boolForKey:[kGatewayKey stringByAppendingString:uuid]];
+}
+
++ (void) gatewayAnsweredForHost:(NSString*)uuid {
+    if (uuid.length > 0) {
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:[kGatewayKey stringByAppendingString:uuid]];
+    }
+}
+
++ (TPTargetType) targetTypeForHost:(NSString*)uuid {
+    NSNumber* stored = [self entryForHost:uuid][kTargetTypeKey];
+    if (stored != nil) {
+        return [self awaitsGatewayForHost:uuid] ? TPTargetDesktop : (TPTargetType)stored.integerValue;
+    }
+@end
+@@ Limelight/ViewControllers/HostSettingsViewController.m
+        case HostSectionType: return @"This Host Is";
+====
+        case HostSectionType: return @"The PC You Stream From Is";
+@end
+@@ Limelight/ViewControllers/HostSettingsViewController.m
+            return @"Decides how touch and the key bar behave on this host.";
+====
+            return @"Decides the keys on the key bar. \"Phone\" is only for a phone behind TracePort's own gateway.";
+@end
+@@ Limelight/ViewControllers/HostSettingsViewController.m
+        [HostProfile setTargetType:type forHost:_uuid];
+====
+        [HostProfile setTargetType:type forHost:_uuid];
+        if ([HostProfile awaitsGatewayForHost:_uuid]) {
+            UIAlertController *alert =
+                [UIAlertController alertControllerWithTitle:@"No Phone Gateway Yet"
+                                                    message:@"This is for a phone that TracePort's own gateway shows in place of a PC. Until such a gateway answers here, Suara treats this as a Windows / Linux PC, with its keys and the microphone."
+                                             preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+        }
+@end
+@@ Limelight/Input/KeyBarView.m
+    for (NSNumber *kindNumber in @[@(KeyMacroHostMacOS), @(KeyMacroHostWindows), @(KeyMacroHostPhone)]) {
+====
+    NSArray<NSNumber *> *kinds = @[@(KeyMacroHostMacOS), @(KeyMacroHostWindows)];
+    if (current == KeyMacroHostPhone) kinds = [kinds arrayByAddingObject:@(KeyMacroHostPhone)];
+    for (NSNumber *kindNumber in kinds) {
+@end
+@@ Limelight/Input/KeyMacros.m
++ (KeyMacroHost)defaultHost {
+    return KeyMacroHostMacOS;
+====
++ (KeyMacroHost)defaultHost {
+    return KeyMacroHostWindows;
+@end
+
+# ---------------------------------------------------------------- the log tells starts, closes and crashes apart
+
+@@ Limelight/AppDelegate.m
+    return YES;
+}
+
+#if !TARGET_OS_TV
+- (void)application:(UIApplication *)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)deviceToken {
+====
+    Log(LOG_I, @"Suara %@ started", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
+    return YES;
+}
+
+#if !TARGET_OS_TV
+- (void)application:(UIApplication *)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)deviceToken {
+@end
+@@ Limelight/AppDelegate.m
+    // Saves changes in the application's managed object context before the application terminates.
+====
+    Log(LOG_I, @"Suara is being closed");
+    // Saves changes in the application's managed object context before the application terminates.
 @end
 
 # ---------------------------------------------------------------- microphone: hand the sound to Rust
@@ -288,7 +390,8 @@ ceil(buffer.frameLength * _outFormat.sampleRate / buffer.format.sampleRate)
 ====
     TPMicUplink *_micUplink;
     SuaraBridge *_suara;                                 // the PC that takes the microphone and lists its monitors
-    BOOL _micStartedItself;                              // done once per stream; after that the button decides
+    BOOL _micWanted;                                     // goes on as soon as the PC can use it
+    NSString *_micLine;                                  // the last line shown about it (sayHowMicStands)
 @end
 @@ Limelight/ViewControllers/StreamFrameViewController.m
     // Only cleanup when we're being destroyed
@@ -498,9 +601,18 @@ ceil(buffer.frameLength * _outFormat.sampleRate / buffer.format.sampleRate)
 /// Once per stream; a reconnect finds it running. A phone host has its gateway for this.
 - (void)startSuara {
     if (_phoneHost || _suara != nil) return;
+    [self buildPhoneToast];
+    _phoneToast.numberOfLines = 0;
+    if ([HostProfile awaitsGatewayForHost:_streamConfig.hostUuid]) [self lookForGateway];
+    _micWanted = SuaraBridge.micStartsWithStream;
+    NSString *name = nil;
+    for (TemporaryHost *host in [[[DataManager alloc] init] getHosts]) {
+        if ([host.uuid isEqualToString:_streamConfig.hostUuid]) name = host.name;
+    }
     _suara = [[SuaraBridge alloc] initWithOwner:self
                                            host:[TPMicUplink bareHost:_streamConfig.host]
-                                         hostId:_streamConfig.hostUuid ?: _streamConfig.host];
+                                         hostId:_streamConfig.hostUuid ?: _streamConfig.host
+                                           name:name];
     __weak StreamFrameViewController *weakSelf = self;
     _suara.changed = ^{ [weakSelf suaraChanged]; };
     [self.view addSubview:_suara.monitorButton];
@@ -508,16 +620,63 @@ ceil(buffer.frameLength * _outFormat.sampleRate / buffer.format.sampleRate)
     [_suara start];
 }
 
-/// The PC answered or went quiet, or the app came back on screen.
+/// This host was called a phone and has never answered as one. Asked once per stream.
+- (void)lookForGateway {
+    NSString *uuid = _streamConfig.hostUuid;
+    PhoneActionClient *client = [[PhoneActionClient alloc] initWithHost:_streamConfig.host
+                                                              httpsPort:_streamConfig.httpsPort
+                                                             serverCert:_streamConfig.serverCert];
+    __weak StreamFrameViewController *weakSelf = self;
+    [client fetchStatus:^(NSDictionary *status) {
+        [client invalidate];
+        if (status == nil) return;
+        [HostProfile gatewayAnsweredForHost:uuid];
+        [weakSelf showPhoneToast:@"Phone gateway found. Open this host again for the phone's controls." ok:YES seconds:6];
+    }];
+}
+
+/// The PC can use the microphone, or no longer can, or the app came back on screen.
 - (void)suaraChanged {
     if (_suara == nil) return;
-    [self updateMicButton];
-    if (_suara.linked && !_micStartedItself && SuaraBridge.micStartsWithStream && !_micUplink.running
+    if (_micWanted && _suara.ready && !_micUplink.running && !_micBusy
         && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
-        _micStartedItself = YES;
+        _micWanted = NO;
         Log(LOG_I, @"Mic uplink: on with the stream");
         [self setMic:YES quietly:YES];
+        return;
     }
+    [self updateMicButton];
+    [self sayHowMicStands];
+}
+
+/// One line at the top of the screen, each time the answer is a new one.
+- (void)sayHowMicStands {
+    if (_suara == nil || _micBusy) return;
+    BOOL on = _micUplink.running;
+    if (!on && !_micWanted) return;
+    if (!_suara.ready && self.presentedViewController != nil) return;    // a dialog is saying it already
+    NSString *line = !_suara.ready ? _suara.missing : on ? @"✓ Your PC hears this iPad" : nil;
+    if (line == nil || [line isEqualToString:_micLine]) return;
+    _micLine = line;
+    [self showPhoneToast:line ok:_suara.ready seconds:_suara.ready ? 2.5 : 7];
+}
+
+/// The microphone was touched while the PC cannot use it. It goes on by itself once it can.
+- (void)explainMic {
+    BOOL on = _micUplink.running;
+    _micWanted = !on;
+    [self updateMicButton];
+    if (_suara.missing == nil) {
+        [self showPhoneToast:@"Looking for Suara on your PC…" ok:YES seconds:2.5];
+        return;
+    }
+    __weak StreamFrameViewController *weakSelf = self;
+    [_suara explainWithButton:on ? @"Turn Microphone Off" : _suara.linked ? @"Turn On Anyway" : nil action:^{
+        StreamFrameViewController *me = weakSelf;
+        if (me == nil) return;
+        me->_micWanted = NO;
+        [me setMic:!on quietly:NO];
+    }];
 }
 
 - (void)showMicButton {
@@ -533,24 +692,52 @@ ceil(buffer.frameLength * _outFormat.sampleRate / buffer.format.sampleRate)
 @@ Limelight/ViewControllers/StreamFrameViewController.m
     _micButton.backgroundColor = on ? [UIColor systemRedColor]
 ====
-    BOOL unheard = on && _suara != nil && !_suara.linked;       // on, but the PC is not answering
+    BOOL unheard = (on || _micWanted) && _suara.missing != nil;     // touching it says why (explainMic)
     _micButton.backgroundColor = unheard ? [UIColor systemOrangeColor]
                                : on ? [UIColor systemRedColor]
 @end
 @@ Limelight/ViewControllers/StreamFrameViewController.m
     _micButton.accessibilityValue = on ? @"On" : @"Off";
 ====
-    _micButton.accessibilityValue = unheard ? @"On, PC not answering" : on ? @"On" : @"Off";
+    _micButton.accessibilityValue = unheard ? @"The PC cannot hear it yet" : on ? @"On" : @"Off";
 @end
 @@ Limelight/ViewControllers/StreamFrameViewController.m
     BOOL on = !_micUplink.running;
 ====
-    BOOL on = !_micUplink.running;
-    if (on && _suara != nil && !_suara.paired) {
-        [_suara askForCode];
+    if (_suara != nil && !_suara.ready) {
+        [self explainMic];
         return;
     }
-    _micStartedItself = YES;             // from here on it is the owner's choice
+    _micWanted = NO;                     // from here on it is the owner's choice
+    BOOL on = !_micUplink.running;
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+                Log(LOG_W, @"Mic uplink: not turned on for the call: %@", err);
+====
+                Log(LOG_W, @"Mic uplink: did not go on by itself: %@", err);
+                if (self->_suara != nil) [self showPhoneToast:err ok:NO seconds:7];
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+    _micSettledAt = CACurrentMediaTime();
+    [self updateMicButton];
+====
+    _micSettledAt = CACurrentMediaTime();
+    [self updateMicButton];
+    [self sayHowMicStands];
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+- (void)showPhoneToast:(NSString *)text ok:(BOOL)ok {
+====
+- (void)showPhoneToast:(NSString *)text ok:(BOOL)ok {
+    [self showPhoneToast:text ok:ok seconds:ok ? 1.2 : 3.5];
+}
+
+- (void)showPhoneToast:(NSString *)text ok:(BOOL)ok seconds:(double)seconds {
+@end
+@@ Limelight/ViewControllers/StreamFrameViewController.m
+(int64_t)((ok ? 1.2 : 3.5) * NSEC_PER_SEC)
+====
+(int64_t)(seconds * NSEC_PER_SEC)
 @end
 @@ Limelight/ViewControllers/StreamFrameViewController.m
                 self->_micUplink.micPort = [TPMicUplink portForHttpsPort:self.streamConfig.httpsPort];

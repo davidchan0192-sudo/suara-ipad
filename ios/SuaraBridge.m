@@ -15,11 +15,17 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
 @implementation SuaraBridge {
     __weak UIViewController *_owner;
     NSString *_host;
+    NSString *_name;
     NSString *_codeKey;
     NSString *_declinedKey;
     SuaraLink *_link;           // guarded by self: the microphone's queue uses it too
     NSTimer *_timer;
     uint32_t _revision;
+    uint32_t _state;            // SUARA_LOOKING to SUARA_READY, as last polled
+    NSString *_trouble;         // the PC's own words, in SUARA_TROUBLE
+    BOOL _asked;                // for the pairing code, since the link was started
+    BOOL _typedNow;             // the code in use was typed during this stream
+    __weak UIAlertController *_explanation;
     NSInteger _chosen;          // the monitor last switched to from here; -1 when not known
 }
 
@@ -31,10 +37,11 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
     [[NSUserDefaults standardUserDefaults] setBool:!on forKey:kMicManualKey];
 }
 
-- (instancetype)initWithOwner:(UIViewController *)owner host:(NSString *)host hostId:(NSString *)hostId {
+- (instancetype)initWithOwner:(UIViewController *)owner host:(NSString *)host hostId:(NSString *)hostId name:(NSString *)name {
     self = [super init];
     _owner = owner;
     _host = [host copy];
+    _name = [name copy] ?: @"your PC";
     _codeKey = [@"suara.code." stringByAppendingString:hostId];
     _declinedKey = [@"suara.declined." stringByAppendingString:hostId];
     _chosen = -1;
@@ -64,28 +71,14 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
     return [[NSUserDefaults standardUserDefaults] stringForKey:_codeKey];
 }
 
-- (BOOL)paired {
-    return self.code != nil;
-}
-
-- (BOOL)linked {
-    @synchronized (self) {
-        return suara_connected(_link);
-    }
-}
-
 - (void)start {
-    if (self.code == nil) {
-        if (![[NSUserDefaults standardUserDefaults] boolForKey:_declinedKey]) {
-            [self askForCode];
-        }
-        return;
-    }
+    NSString *code = self.code;
     @synchronized (self) {
         if (_link != NULL) return;
-        _link = suara_start(_host.UTF8String, SUARA_PORT, self.code.UTF8String, UIDevice.currentDevice.name.UTF8String);
+        // With no code yet it finds out whether Suara is open on the PC, and poll asks for the code
+        _link = suara_start(_host.UTF8String, SUARA_PORT, code.UTF8String, UIDevice.currentDevice.name.UTF8String);
     }
-    _revision = 0;
+    Log(LOG_I, @"Suara: looking for the PC at %@ (%@)", _host, code != nil ? @"paired before" : @"not paired yet");
     __weak SuaraBridge *weakSelf = self;
     _timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         [weakSelf poll];
@@ -100,6 +93,9 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
         suara_stop(_link);
         _link = NULL;
     }
+    _revision = 0;
+    _state = SUARA_LOOKING;
+    _asked = NO;
     _monitorButton.hidden = YES;
 }
 
@@ -110,15 +106,88 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
 }
 
 - (void)poll {
-    uint32_t now;
+    uint32_t revision, state;
+    char trouble[256];
     @synchronized (self) {
-        now = suara_revision(_link);
+        revision = suara_revision(_link);
+        state = suara_state(_link);
+        suara_trouble(_link, trouble, sizeof(trouble));
     }
-    if (now == _revision) return;
-    _revision = now;
-    Log(LOG_I, @"Suara: the PC is %@", self.linked ? @"answering" : @"not answering");
-    [self rebuildMonitors];
-    if (self.changed) self.changed();
+    BOOL news = revision != _revision;
+    if (news) {
+        _revision = revision;
+        _trouble = [NSString stringWithUTF8String:trouble] ?: @"";
+        if (state != _state) {
+            _state = state;
+            Log(LOG_I, @"Suara: %@", [self stateInWords]);
+            [_explanation dismissViewControllerAnimated:YES completion:nil];    // no longer true
+        }
+    }
+    // Again at the next poll while another dialog is up
+    if (_state == SUARA_OTHER_CODE && !_asked && ![[NSUserDefaults standardUserDefaults] boolForKey:_declinedKey]
+        && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+        [self askForCode];
+    }
+    if (news) {
+        [self rebuildMonitors];
+        if (self.changed) self.changed();
+    }
+}
+
+#pragma mark - How it stands
+
+- (BOOL)ready {
+    return _state == SUARA_READY;
+}
+
+- (BOOL)linked {
+    return _state >= SUARA_TROUBLE;
+}
+
+/// For the log.
+- (NSString *)stateInWords {
+    switch (_state) {
+        case SUARA_NO_ANSWER: return @"no answer from the PC";
+        case SUARA_OTHER_CODE: return @"the PC is there, with another pairing code";
+        case SUARA_TROUBLE: return [@"connected, but the PC cannot use the microphone: " stringByAppendingString:_trouble];
+        case SUARA_READY: return @"the PC is ready for the microphone";
+        default: return @"looking for the PC";
+    }
+}
+
+- (NSString *)missing {
+    switch (_state) {
+        case SUARA_NO_ANSWER: return @"Suara isn't answering on your PC, so it can't hear this iPad. Tap the microphone for help.";
+        case SUARA_OTHER_CODE: return @"Your PC needs its pairing code to hear this iPad. Tap the microphone to type it.";
+        case SUARA_TROUBLE: return _trouble;
+        default: return nil;
+    }
+}
+
+- (void)explainWithButton:(NSString *)title action:(void (^)(void))action {
+    if (_state == SUARA_OTHER_CODE) {
+        [self askForCode];
+        return;
+    }
+    UIViewController *owner = _owner;
+    if (owner == nil || owner.presentedViewController != nil) return;
+    BOOL trouble = _state == SUARA_TROUBLE;
+    NSString *message = trouble ? _trouble : [NSString stringWithFormat:
+        @"The microphone needs Suara open on the PC you are streaming from, %@.\n\n"
+        @"1. On that PC, open Suara.exe and leave it open.\n"
+        @"2. If Windows Firewall comes up there, let the iPad in.\n\n"
+        @"This iPad keeps looking, and the microphone goes on by itself.", _name];
+    UIAlertController *say =
+        [UIAlertController alertControllerWithTitle:trouble ? @"Your PC can't hear this iPad yet" : @"Suara isn't answering on your PC"
+                                            message:message preferredStyle:UIAlertControllerStyleAlert];
+    if (title != nil) {
+        [say addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            action();
+        }]];
+    }
+    [say addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [owner presentViewController:say animated:YES completion:nil];
+    _explanation = say;
 }
 
 #pragma mark - Monitors
@@ -160,16 +229,22 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
 #pragma mark - Pairing
 
 - (void)askForCode {
-    [self askForCode:@"To use this iPad's microphone on your PC, open Suara on the PC and type its pairing code here."];
+    [self askForCode:self.code == nil
+        ? @"Suara is open on your PC. Type the pairing code it shows there, and your PC can hear this iPad."
+        : _typedNow ? @"That isn't the code your PC shows. Check it and type it again."
+                    : @"Suara on your PC has a new pairing code. Type the one it shows there."];
 }
 
 - (void)askForCode:(NSString *)message {
     UIViewController *owner = _owner;
     if (owner == nil || owner.presentedViewController != nil) return;
+    _asked = YES;
+    NSString *before = _typedNow ? self.code : nil;
     UIAlertController *ask = [UIAlertController alertControllerWithTitle:@"Pair with your PC" message:message
                                                           preferredStyle:UIAlertControllerStyleAlert];
     [ask addTextFieldWithConfigurationHandler:^(UITextField *f) {
         f.placeholder = @"ABCD-EFGH-JKMN-PQRS";
+        f.text = before;
         f.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
         f.autocorrectionType = UITextAutocorrectionTypeNo;
         f.spellCheckingType = UITextSpellCheckingTypeNo;
@@ -193,6 +268,7 @@ enum { kMaxMonitors = 12 };     // Sunshine's shortcuts stop at F13; so does the
         }
         [[NSUserDefaults standardUserDefaults] setObject:typed forKey:me->_codeKey];
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:me->_declinedKey];
+        me->_typedNow = YES;
         [me stop];
         [me start];
         if (me.changed) me.changed();
