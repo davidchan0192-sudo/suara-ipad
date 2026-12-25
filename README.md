@@ -8,9 +8,13 @@ Stream your PC to an iPad with Sunshine, and use the iPad's microphone as the PC
 
 ## On the PC (the one running Sunshine)
 
-1. Install a virtual microphone, [VB-CABLE](https://vb-audio.com/Cable/), and restart.
-2. Open `Suara.exe` and keep it open. If Windows' firewall asks, allow it on **private** networks.
-3. It shows a pairing code. The iPad asks for it once, on its first stream.
+1. Open `Suara.exe` and leave it open. Its window says what is still missing on this PC:
+   - **Let the iPad in** opens Windows' firewall for it.
+   - **Install VB-CABLE** fetches the free virtual microphone from its maker, [VB-Audio](https://vb-audio.com/Cable/).
+     Click *Install Driver* in its window, then restart the PC.
+2. It shows a pairing code. The iPad asks for it once, as soon as it finds Suara on the PC.
+3. Speak into the iPad. The bar in the window moves when the PC hears you. In Discord, Zoom and so on, choose
+   *CABLE Output* or *Default* as the microphone.
 
 ## On the iPad
 
@@ -18,8 +22,8 @@ Stream your PC to an iPad with Sunshine, and use the iPad's microphone as the PC
    With a free Apple ID it has to be installed again every 7 days.
 2. Open Suara, choose the PC and start a stream. Allow the microphone and local network when asked.
 
-The round microphone button is red when the PC hears you and orange when Suara on the PC is not
-answering. **Mic Starts with Stream** is in the ⋯ menu of the key bar.
+The round microphone button is red when the PC hears you, and orange when something is missing: tap it to see
+what. **Mic Starts with Stream** is in the ⋯ menu of the key bar.
 
 ## Limits
 
@@ -31,7 +35,7 @@ answering. **Mic Starts with Stream** is in the ⋯ menu of the key bar.
 | Folder | What it is |
 |---|---|
 | `rust/core` | Protocol, encryption, jitter buffer, link to the PC. Tests: `cargo test -p suara-core` |
-| `rust/pc` | The Windows program: `cargo build --release -p suara-pc` |
+| `rust/pc` | The Windows program: `cargo build --release -p suara-pc`, run in `rust`. `Suara.exe --check` prints what it finds on a PC |
 | `rust/ios` | The Rust library inside the iPad app, and `examples/fake_ipad.rs` to test the PC without one |
 | `rust/patch` | Applies `ios/edits.txt` to TracePort; stops if any edit does not fit |
 | `ios` | What is added to and changed in TracePort |
