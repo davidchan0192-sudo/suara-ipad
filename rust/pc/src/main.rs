@@ -2,12 +2,15 @@
 //! Suara for Windows: takes the iPad's microphone and tells the iPad about the monitors.
 mod mic;
 mod monitors;
+mod system;
 
 use eframe::egui;
-use std::net::UdpSocket;
+use socket2::{Domain, Socket, Type};
+use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use suara_core::{crypto, jitter::Jitter, msg::Monitor, server::Server, PORT};
 
@@ -32,100 +35,194 @@ fn code(renew: bool) -> String {
     }
 }
 
+/// What the window shows.
 #[derive(Default, Clone)]
 struct State {
     peer: Option<String>,
-    mic: Option<String>,
+    /// When an iPad last tried another pairing code.
+    stranger: Option<Instant>,
+    /// Why nothing can work at all.
     problem: Option<String>,
+    /// This PC has been looked at: `mic` and `trouble` mean something.
+    looked: bool,
+    mic: Option<String>,
+    /// Why programs here cannot hear the iPad. The iPad shows this too.
+    trouble: String,
+    firewall: Option<bool>,
     monitors: Vec<Monitor>,
     lost: u64,
     received: u64,
+    /// The loudest sound of the last moment, 0 to 1, and when the iPad last sent any.
+    level: f32,
+    spoke: Option<Instant>,
 }
 
-type Sound = (cpal::Stream, mic::AsDefault);
+/// ", NAME": the name the iPad's list shows. There may be another PC with a Suara open for nothing.
+fn this_pc() -> String {
+    std::env::var("COMPUTERNAME").map(|n| format!(", {n}")).unwrap_or_default()
+}
 
-/// The network thread. Owns the virtual microphone while an iPad is connected.
-fn serve(code: String, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
+fn recent(t: Option<Instant>, seconds: u64) -> bool {
+    t.is_some_and(|t| t.elapsed() < Duration::from_secs(seconds))
+}
+
+fn open_port() -> std::io::Result<UdpSocket> {
     // SUARA_BIND=127.0.0.1 keeps a test on this PC, so Windows' firewall has nothing to ask
-    let bind = std::env::var("SUARA_BIND").unwrap_or("0.0.0.0".into());
-    let sock = match UdpSocket::bind((bind.as_str(), PORT)) {
-        Ok(s) => s,
-        Err(e) => {
-            state.lock().unwrap().problem = Some(format!("Port {PORT} is in use. Is Suara already open? ({e})"));
-            return;
-        }
+    if let Ok(only) = std::env::var("SUARA_BIND") {
+        return UdpSocket::bind((only.as_str(), PORT));
+    }
+    let both_kinds = || -> std::io::Result<UdpSocket> {
+        let s = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+        s.set_only_v6(false)?;
+        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, PORT)).into())?;
+        Ok(s.into())
     };
+    both_kinds().or_else(|_| UdpSocket::bind(("0.0.0.0", PORT))) // a PC with IPv6 switched off
+}
+
+/// The network thread.
+fn serve(sock: UdpSocket, code: &str, state: &Mutex<State>, jitter: &Mutex<Jitter>, stop: &AtomicBool) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
-    let mut server = Server::new(&code);
-    let jitter = Arc::new(Mutex::new(Jitter::default()));
-    let mut sound: Option<Sound> = None;
-    let mut looked: Option<Instant> = None;
+    let mut server = Server::new(code);
     let mut buf = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
-        if looked.map_or(true, |t| t.elapsed() > Duration::from_secs(2)) {
-            looked = Some(Instant::now());
-            let found = mic::find();
-            let mons = monitors::list();
-            if let (Some(m), true, true) = (&found, server.peer().is_some(), sound.is_none()) {
-                sound = start_sound(m, &jitter, &state); // the cable was installed mid-stream
-            }
-            let (lost, received) = {
-                let j = jitter.lock().unwrap();
-                (j.lost, j.received)
-            };
-            let mut s = state.lock().unwrap();
-            s.mic = found.map(|m| m.record_name);
-            s.monitors = mons;
-            (s.lost, s.received) = (lost, received);
-        }
-        let mut over = server.expired(Instant::now());
+        server.expired(Instant::now());
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
-            let mons = state.lock().unwrap().monitors.clone();
-            let out = server.packet(&buf[..n], from, Instant::now(), &mons);
+            let (looked, monitors, trouble) = {
+                let s = state.lock().unwrap();
+                (s.looked, s.monitors.clone(), s.trouble.clone())
+            };
+            if !looked {
+                continue; // just started; the iPad asks again in a second
+            }
+            let out = server.packet(&buf[..n], from, Instant::now(), &monitors, &trouble);
             if let Some(r) = out.reply {
                 let _ = sock.send_to(&r, from);
             }
             if out.joined {
                 jitter.lock().unwrap().reset();
-                if sound.is_none() {
-                    sound = mic::find().and_then(|m| start_sound(&m, &jitter, &state));
-                }
+            }
+            let mut s = state.lock().unwrap();
+            if out.other_code {
+                s.stranger = Some(Instant::now());
             }
             if let Some((seq, pcm)) = out.audio {
+                let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0;
+                s.level = peak.max(s.level * 0.93);
+                s.spoke = Some(Instant::now());
+                drop(s);
                 jitter.lock().unwrap().push(seq, &pcm);
             }
-            over |= out.left;
-        }
-        if over {
-            sound = None;
         }
         state.lock().unwrap().peer = server.peer().map(|p| p.0.to_string());
     }
+    state.lock().unwrap().peer = None;
 }
 
-fn start_sound(m: &mic::VirtualMic, j: &Arc<Mutex<Jitter>>, state: &Mutex<State>) -> Option<Sound> {
-    let r = mic::play(&m.play_name, j.clone());
-    state.lock().unwrap().problem = r.as_ref().err().cloned();
-    Some((r.ok()?, mic::AsDefault::take(m)))
+const NO_CABLE: &str = "The PC has no virtual microphone yet. Open Suara on the PC and click \"Install VB-CABLE\".";
+
+/// The sound thread: looks after the virtual microphone, and owns it while an iPad is connected.
+fn tend(state: &Mutex<State>, jitter: &Arc<Mutex<Jitter>>, stop: &AtomicBool) {
+    let dead = Arc::new(AtomicBool::new(false));
+    let mut sound: Option<(cpal::Stream, mic::AsDefault)> = None;
+    let mut found: Option<mic::VirtualMic> = None;
+    let mut checked: Option<(Instant, Result<(), String>)> = None;
+    let mut looked: Option<Instant> = None;
+    let mut wanted = false;
+    while !stop.load(Ordering::Relaxed) {
+        let connected = state.lock().unwrap().peer.is_some();
+        let gone = dead.swap(false, Ordering::Relaxed);
+        if connected != wanted || gone {
+            looked = None;
+        }
+        wanted = connected;
+        if !wanted || gone {
+            sound = None;
+        }
+        if recent(looked, 2) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        looked = Some(Instant::now());
+
+        let now = mic::find();
+        if now != found {
+            (found, sound, checked) = (now, None, None);
+        }
+        let (monitors, firewall) = (monitors::list(), system::firewall_open());
+        let (lost, received) = {
+            let j = jitter.lock().unwrap();
+            (j.lost, j.received)
+        };
+        {
+            let mut s = state.lock().unwrap();
+            s.mic = found.as_ref().map(|m| m.record_name.clone());
+            (s.monitors, s.firewall, s.lost, s.received) = (monitors, firewall, lost, received);
+        }
+        let works = match &found {
+            None => Err(NO_CABLE.to_string()),
+            Some(m) => {
+                let on = if wanted && sound.is_none() {
+                    mic::play(&m.play_name, jitter.clone(), dead.clone())
+                        .map(|s| sound = Some((s, mic::AsDefault::take(m))))
+                } else {
+                    Ok(())
+                };
+                let known = checked.as_ref().filter(|c| c.1.is_ok() || recent(Some(c.0), 10)).map(|c| c.1.clone());
+                on.and_then(|_| {
+                    known.unwrap_or_else(|| {
+                        let r = mic::check(m);
+                        checked = Some((Instant::now(), r.clone()));
+                        r
+                    })
+                })
+            }
+        };
+        let mut s = state.lock().unwrap();
+        s.trouble = works.err().unwrap_or_default();
+        s.looked = true;
+    }
 }
 
 struct Running {
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Running {
     fn start(code: &str, state: &Arc<Mutex<State>>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (c, st, sp) = (code.to_string(), state.clone(), stop.clone());
-        Self { stop, thread: Some(std::thread::spawn(move || serve(c, st, sp))) }
+        let sock = match open_port() {
+            Ok(s) => s,
+            Err(e) => {
+                state.lock().unwrap().problem = Some(match e.kind() {
+                    std::io::ErrorKind::AddrInUse => {
+                        "Suara is already open on this PC. Look for it on the taskbar, and close this window.".into()
+                    }
+                    _ => format!("Windows will not let Suara listen for the iPad: {e}"),
+                });
+                return Self { stop, threads: vec![] };
+            }
+        };
+        // Only now: another Suara that is open would lose the microphone it is using
+        mic::AsDefault::recover();
+        let jitter = Arc::new(Mutex::new(Jitter::default()));
+        let net = {
+            let (code, state, jitter, stop) = (code.to_string(), state.clone(), jitter.clone(), stop.clone());
+            std::thread::spawn(move || serve(sock, &code, &state, &jitter, &stop))
+        };
+        let sound = {
+            let (state, stop) = (state.clone(), stop.clone());
+            std::thread::spawn(move || tend(&state, &jitter, &stop))
+        };
+        Self { stop, threads: vec![net, sound] }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join(); // puts the normal microphone back before we exit
         }
     }
@@ -136,70 +233,140 @@ struct App {
     state: Arc<Mutex<State>>,
     running: Option<Running>,
     asked: bool,
+    /// How installing VB-CABLE is going; empty before it was asked for.
+    cable: Arc<Mutex<String>>,
+    autostart: bool,
 }
 
 const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 180, 90);
 const RED: egui::Color32 = egui::Color32::from_rgb(225, 90, 80);
 const AMBER: egui::Color32 = egui::Color32::from_rgb(220, 150, 40);
 
+impl App {
+    fn pairing(&mut self, ui: &mut egui::Ui, s: &State) {
+        ui.label("Pairing code. Type it into Suara on the iPad, once:");
+        ui.label(egui::RichText::new(crypto::pretty_code(&self.code)).monospace().size(22.0));
+        if s.peer.is_none() && recent(s.stranger, 5) {
+            ui.colored_label(AMBER, "Your iPad found this PC but has another code. Type this one into it.");
+        }
+        if !self.asked {
+            self.asked = ui.button("New code...").clicked();
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("The iPad will need the new code.");
+            if ui.button("Make a new one").clicked() {
+                drop(self.running.take()); // frees the port first
+                self.code = code(true);
+                self.running = Some(Running::start(&self.code, &self.state));
+                self.asked = false;
+            }
+            if ui.button("Cancel").clicked() {
+                self.asked = false;
+            }
+        });
+    }
+
+    fn microphone(&mut self, ui: &mut egui::Ui, s: &State) {
+        match &s.mic {
+            None if !s.looked => {
+                ui.weak("Looking for the microphone...");
+                return;
+            }
+            None => {
+                ui.colored_label(AMBER, "This PC has no virtual microphone yet, so programs cannot hear the iPad.");
+                let step = self.cable.lock().unwrap().clone();
+                if step.is_empty() {
+                    if ui.button("Install VB-CABLE").clicked() {
+                        self.install_cable();
+                    }
+                    ui.label("A free virtual microphone, fetched from its maker, VB-Audio. Windows will ask for permission.");
+                } else {
+                    ui.label(step);
+                    ui.hyperlink(system::CABLE_PAGE);
+                }
+                return;
+            }
+            Some(m) if s.trouble.is_empty() => ui.colored_label(GREEN, format!("Microphone ready: {m}")),
+            Some(m) => {
+                ui.label(format!("Microphone: {m}"));
+                ui.colored_label(AMBER, &s.trouble)
+            }
+        };
+        if s.peer.is_none() {
+            ui.label("Windows uses it while the iPad is connected, then goes back to your usual one.");
+        } else if recent(s.spoke, 1) {
+            ui.horizontal(|ui| {
+                ui.label("Speak into the iPad:");
+                let loud = (s.level.max(1e-4).log10() * 20.0 + 60.0) / 60.0; // from -60 dB up
+                ui.add(egui::ProgressBar::new(loud.clamp(0.0, 1.0)).desired_width(200.0).fill(GREEN));
+            });
+            ui.label("The bar moves when the PC hears you. In Discord, Zoom and so on, choose this microphone or \"Default\".");
+        } else {
+            ui.colored_label(AMBER, "The iPad's microphone is off. Tap the microphone button in the stream.");
+        }
+    }
+
+    fn install_cable(&self) {
+        let step = self.cable.clone();
+        *step.lock().unwrap() = "Fetching VB-CABLE...".into();
+        std::thread::spawn(move || {
+            let now = match system::install_cable() {
+                Ok(()) => "In the window that opened, click \"Install Driver\". Then restart this PC and open Suara again.".into(),
+                Err(e) => format!("That did not work ({e}). You can install it from its page, then restart this PC:"),
+            };
+            *step.lock().unwrap() = now;
+        });
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(500));
         let s = self.state.lock().unwrap().clone();
+        ctx.request_repaint_after(Duration::from_millis(if s.peer.is_some() { 60 } else { 500 }));
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.style_mut().spacing.item_spacing.y = 8.0;
-            ui.heading("Suara");
-            match &s.peer {
-                Some(n) => ui.colored_label(GREEN, format!("Connected to {n}")),
-                None => ui.label("Waiting for your iPad"),
-            };
-            if let Some(p) = &s.problem {
-                ui.colored_label(RED, p);
-            }
-            ui.separator();
-            ui.label("Pairing code. Type it into Suara on the iPad, once:");
-            ui.label(egui::RichText::new(crypto::pretty_code(&self.code)).monospace().size(22.0));
-            if self.asked {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.style_mut().spacing.item_spacing.y = 8.0;
                 ui.horizontal(|ui| {
-                    ui.label("The iPad will need the new code.");
-                    if ui.button("Make a new one").clicked() {
-                        drop(self.running.take()); // frees the port first
-                        self.code = code(true);
-                        self.running = Some(Running::start(&self.code, &self.state));
-                        self.asked = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.asked = false;
-                    }
+                    ui.heading("Suara");
+                    ui.weak(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR")));
                 });
-            } else if ui.button("New code...").clicked() {
-                self.asked = true;
-            }
-            ui.separator();
-            match &s.mic {
-                Some(m) => {
-                    ui.label(format!("Microphone: {m}"));
-                    ui.weak("Windows uses it while the iPad is connected, then goes back to your usual one.");
+                if let Some(p) = &s.problem {
+                    ui.colored_label(RED, p);
+                    return;
                 }
-                None => {
-                    ui.colored_label(AMBER, "No virtual microphone found.");
-                    ui.label("Install VB-CABLE, then restart the PC:");
-                    ui.hyperlink("https://vb-audio.com/Cable/");
+                match &s.peer {
+                    Some(n) => ui.colored_label(GREEN, format!("Connected to {n}")),
+                    None => ui.label(format!("Waiting for your iPad. Start a stream on it from this PC{}.", this_pc())),
+                };
+                if s.firewall == Some(false) && s.peer.is_none() {
+                    ui.colored_label(AMBER, "Windows Firewall keeps the iPad out.");
+                    if ui.button("Let the iPad in").clicked() {
+                        system::ask_to_let_in();
+                    }
                 }
-            }
-            ui.separator();
-            ui.label(match s.monitors.len() {
-                0 => "Monitors: none found".to_string(),
-                1 => "Monitors: 1 (the iPad shows its switcher from 2 up)".to_string(),
-                n => format!("Monitors: {n}"),
+                ui.separator();
+                self.pairing(ui, &s);
+                ui.separator();
+                self.microphone(ui, &s);
+                ui.separator();
+                ui.label(match s.monitors.len() {
+                    0 => "Monitors: none found".to_string(),
+                    1 => "Monitors: 1 (the iPad shows its switcher from 2 up)".to_string(),
+                    n => format!("Monitors: {n}"),
+                });
+                for m in &s.monitors {
+                    let main = if m.primary { ", main" } else { "" };
+                    ui.label(format!("   {}. {} ({} x {}{main})", m.index + 1, m.name, m.width, m.height));
+                }
+                if s.received > 0 {
+                    ui.weak(format!("Sound packets: {} received, {} lost", s.received, s.lost));
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.autostart, "Open Suara when I sign in to Windows").changed() {
+                    system::start_with_windows(self.autostart);
+                }
             });
-            for m in &s.monitors {
-                let main = if m.primary { ", main" } else { "" };
-                ui.label(format!("   {}. {} ({} x {}{main})", m.index + 1, m.name, m.width, m.height));
-            }
-            if s.received > 0 {
-                ui.weak(format!("Sound packets: {} received, {} lost", s.received, s.lost));
-            }
         });
     }
 }
@@ -210,8 +377,9 @@ fn headless(seconds: u64, state: &Mutex<State>) {
     while start.elapsed() < Duration::from_secs(seconds) {
         let s = state.lock().unwrap().clone();
         let now = format!(
-            "peer={:?} mic={:?} problem={:?} monitors={} received={} lost={} default={:?}",
-            s.peer, s.mic, s.problem, s.monitors.len(), s.received, s.lost, mic::default_name()
+            "peer={:?} stranger={} mic={:?} trouble={:?} problem={:?} firewall={:?} monitors={} received={} lost={} level={:.3} default={:?}",
+            s.peer, recent(s.stranger, 5), s.mic, s.trouble, s.problem, s.firewall, s.monitors.len(), s.received, s.lost, s.level,
+            mic::default_name()
         );
         if now != last {
             println!("{:5.1}s {now}", start.elapsed().as_secs_f32());
@@ -221,14 +389,24 @@ fn headless(seconds: u64, state: &Mutex<State>) {
     }
 }
 
+fn check() {
+    let m = mic::find();
+    println!("virtual microphone: {m:?}\ndefault microphone: {:?}", mic::default_name());
+    println!("can switch the default: {:?}", mic::can_switch());
+    println!("sound comes through: {:?}", m.map(|m| mic::check(&m)));
+    println!("firewall lets the iPad in: {:?}", system::firewall_open());
+    monitors::list().iter().for_each(|m| println!("{m:?}"));
+}
+
 fn main() {
-    monitors::real_sizes();
-    mic::AsDefault::recover();
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--check") {
-        println!("virtual microphone: {:?}\ndefault microphone: {:?}", mic::find(), mic::default_name());
-        monitors::list().iter().for_each(|m| println!("{m:?}"));
-        return;
+    let has = |a: &str| args.iter().any(|x| x == a);
+    if has("--let-in") {
+        std::process::exit(!system::let_in() as i32);
+    }
+    monitors::real_sizes();
+    if has("--check") {
+        return check();
     }
     let state = Arc::new(Mutex::new(State::default()));
     let code = code(false);
@@ -239,10 +417,35 @@ fn main() {
         println!("after closing: default={:?}", mic::default_name());
         return;
     }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")).unwrap_or_default();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([440.0, 430.0]).with_title("Suara"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([480.0, 560.0]).with_title("Suara").with_icon(icon),
         ..Default::default()
     };
-    let app = App { code, state, running, asked: false };
-    let _ = eframe::run_native("Suara", options, Box::new(|_| Ok(Box::new(app))));
+    let autostart = system::starts_with_windows();
+    let app = App { code: code.clone(), state: state.clone(), running, asked: false, cable: Arc::default(), autostart };
+    let minimized = has("--minimized");
+    let window = eframe::run_native(
+        "Suara",
+        options,
+        Box::new(move |cc| {
+            for (theme, gray) in [(egui::Theme::Dark, 210), (egui::Theme::Light, 40)] {
+                cc.egui_ctx.style_mut_of(theme, |s| {
+                    s.visuals.override_text_color = Some(egui::Color32::from_gray(gray)); // easier to read
+                });
+            }
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(minimized));
+            Ok(Box::new(app))
+        }),
+    );
+    if window.is_err() {
+        // No graphics driver the window can be drawn with: everything else still works.
+        let _running = Running::start(&code, &state);
+        std::thread::sleep(Duration::from_secs(4));
+        let trouble = state.lock().unwrap().trouble.clone();
+        system::message(&format!(
+            "Suara is running. Pairing code for the iPad:\n\n{}\n\n{trouble}\n\nLeave this message open: closing it closes Suara.",
+            crypto::pretty_code(&code)
+        ));
+    }
 }
