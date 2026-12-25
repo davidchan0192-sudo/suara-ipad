@@ -5,6 +5,9 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:                # only the newest upload is worth building
+  group: ipa
+  cancel-in-progress: true
 env:
   TRACEPORT: https://github.com/harrison001/traceport
   TRACEPORT_COMMIT: e07d6e3af6bf98e3cfc9bfee64e4b49ec61c01b7
