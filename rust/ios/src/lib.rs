@@ -25,7 +25,9 @@ pub unsafe extern "C" fn suara_code_ok(code: *const c_char) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn suara_start(host: *const c_char, port: u16, code: *const c_char, name: *const c_char) -> *mut Client {
-    let (Some(host), Some(code)) = (text(host), text(code).and_then(crypto::parse_code)) else {
+    // Not paired yet: any code will do for finding out whether Suara is open on the PC.
+    let code = if code.is_null() { Some(crypto::new_code()) } else { text(code).and_then(crypto::parse_code) };
+    let (Some(host), Some(code)) = (text(host), code) else {
         return std::ptr::null_mut();
     };
     Box::into_raw(Box::new(Client::start(host, port, &code, text(name).unwrap_or("iPad"))))
@@ -48,8 +50,23 @@ pub unsafe extern "C" fn suara_push(link: *mut Client, pcm: *const i16, count: u
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn suara_connected(link: *const Client) -> bool {
-    link.as_ref().is_some_and(|l| l.connected())
+pub unsafe extern "C" fn suara_state(link: *const Client) -> u32 {
+    link.as_ref().map_or(0, |l| l.state() as u32)
+}
+
+/// Copies as much as fits, always terminated.
+#[no_mangle]
+pub unsafe extern "C" fn suara_trouble(link: *const Client, out: *mut c_char, max: usize) {
+    if out.is_null() || max == 0 {
+        return;
+    }
+    let t = link.as_ref().map(|l| l.trouble()).unwrap_or_default();
+    let mut n = t.len().min(max - 1);
+    while !t.is_char_boundary(n) {
+        n -= 1;
+    }
+    std::ptr::copy_nonoverlapping(t.as_ptr().cast(), out, n);
+    out.add(n).write(0);
 }
 
 #[no_mangle]
@@ -87,14 +104,21 @@ mod tests {
         unsafe {
             assert!(!suara_code_ok(std::ptr::null()));
             assert!(suara_start(c"127.0.0.1".as_ptr(), 9, c"nope".as_ptr(), std::ptr::null()).is_null());
-            assert!(!suara_connected(std::ptr::null()));
+            assert_eq!(suara_state(std::ptr::null()), 0);
+            let mut words = [1 as c_char; 8];
+            suara_trouble(std::ptr::null(), words.as_mut_ptr(), words.len());
+            assert_eq!(words[0], 0);
+            suara_trouble(std::ptr::null(), std::ptr::null_mut(), 8);
             assert_eq!(suara_monitors(std::ptr::null(), std::ptr::null_mut(), 3), 0);
             suara_push(std::ptr::null_mut(), std::ptr::null(), 5);
             suara_stop(std::ptr::null_mut());
             let l = suara_start(c"127.0.0.1".as_ptr(), 9, c"0000-0000-0000-0000".as_ptr(), std::ptr::null());
-            assert!(!l.is_null() && !suara_connected(l));
+            assert!(!l.is_null() && suara_state(l) == 0);
             suara_push(l, [0i16; 700].as_ptr(), 700);
             suara_stop(l);
+            let unpaired = suara_start(c"127.0.0.1".as_ptr(), 9, std::ptr::null(), std::ptr::null());
+            assert!(!unpaired.is_null());
+            suara_stop(unpaired);
         }
     }
 }
