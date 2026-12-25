@@ -2,16 +2,21 @@
 
 Stream your PC to an iPad with Sunshine, and use the iPad's microphone as the PC's microphone.
 
+### [Download Suara for the PC (1.1.1)](https://github.com/davidchan0192-sudo/suara-ipad/releases/download/v1.1.1/Suara-1.1.1.exe)
+
 - **Microphone:** goes on by itself when a stream starts. The PC goes back to its usual microphone afterwards.
 - **Monitors:** with two or more on the PC, a button on the stream switches between them.
 - **Stays on:** leaving the app or locking the iPad does not end the stream. If the connection drops, it reconnects by itself. Swipe in from the left edge to close it.
 
 ## On the PC (the one running Sunshine)
 
-1. Open `Suara.exe` and leave it open. Its window says what is still missing on this PC:
+1. Open Suara (the download above) and leave it open. Windows does not know it: if it warns you, click *More info*,
+   then *Run anyway*. Its window says what is still missing on this PC:
    - **Let the iPad in** opens Windows' firewall for it.
    - **Install VB-CABLE** fetches the free virtual microphone from its maker, [VB-Audio](https://vb-audio.com/Cable/).
      Click *Install Driver* in its window, then restart the PC.
+   When you update the iPad app, update Suara on the PC too. The first one, with no number next to its name, never gets
+   the iPad to ask for the code. Close the old one: the new one then goes on by itself.
 2. It shows a pairing code. The iPad asks for it once, as soon as it finds Suara on the PC.
 3. Speak into the iPad. The bar in the window moves when the PC hears you. In Discord, Zoom and so on, choose
    *CABLE Output* or *Default* as the microphone.
