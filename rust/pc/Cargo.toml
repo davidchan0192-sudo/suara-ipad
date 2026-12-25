@@ -1,6 +1,6 @@
 [package]
 name = "suara-pc"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -12,6 +12,7 @@ path = "src/main.rs"
 suara-core = { path = "../core" }
 cpal = "0.15"
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+socket2 = "0.6"
 windows-core = "0.58"
 
 [dependencies.windows]
@@ -26,9 +27,15 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
     "Win32_System_Variant",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ]
