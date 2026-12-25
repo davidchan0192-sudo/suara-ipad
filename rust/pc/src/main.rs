@@ -6,6 +6,7 @@ mod system;
 
 use eframe::egui;
 use socket2::{Domain, Socket, Type};
+use std::io::ErrorKind;
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,18 +67,45 @@ fn recent(t: Option<Instant>, seconds: u64) -> bool {
     t.is_some_and(|t| t.elapsed() < Duration::from_secs(seconds))
 }
 
+/// Takes packets over IPv6 and over IPv4.
+fn both_kinds(ip: Ipv6Addr, port: u16) -> std::io::Result<UdpSocket> {
+    let s = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+    s.set_only_v6(false)?;
+    s.bind(&SocketAddr::from((ip, port)).into())?;
+    Ok(s.into())
+}
+
 fn open_port() -> std::io::Result<UdpSocket> {
     // SUARA_BIND=127.0.0.1 keeps a test on this PC, so Windows' firewall has nothing to ask
     if let Ok(only) = std::env::var("SUARA_BIND") {
         return UdpSocket::bind((only.as_str(), PORT));
     }
-    let both_kinds = || -> std::io::Result<UdpSocket> {
-        let s = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
-        s.set_only_v6(false)?;
-        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, PORT)).into())?;
-        Ok(s.into())
-    };
-    both_kinds().or_else(|_| UdpSocket::bind(("0.0.0.0", PORT))) // a PC with IPv6 switched off
+    // Suara 1.0 holds the IPv4 half only, and Windows need not count that as taken below
+    drop(UdpSocket::bind(("0.0.0.0", PORT))?);
+    match both_kinds(Ipv6Addr::UNSPECIFIED, PORT) {
+        Err(e) if e.kind() != ErrorKind::AddrInUse => UdpSocket::bind(("0.0.0.0", PORT)), // IPv6 is switched off
+        r => r,
+    }
+}
+
+/// Another Suara, often an older one, has the port until it is closed. This one waits for that.
+/// None when this one is closed first.
+fn wait_for_port(state: &Mutex<State>, stop: &AtomicBool) -> Option<UdpSocket> {
+    while !stop.load(Ordering::Relaxed) {
+        let problem = match open_port() {
+            Ok(s) => {
+                state.lock().unwrap().problem = None;
+                return Some(s);
+            }
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                "Another Suara is open on this PC, maybe an older one. Close that one, and this one goes on by itself.".into()
+            }
+            Err(e) => format!("Windows will not let Suara listen for the iPad: {e}"),
+        };
+        state.lock().unwrap().problem = Some(problem);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    None
 }
 
 /// The network thread.
@@ -186,43 +214,31 @@ fn tend(state: &Mutex<State>, jitter: &Arc<Mutex<Jitter>>, stop: &AtomicBool) {
 
 struct Running {
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Running {
     fn start(code: &str, state: &Arc<Mutex<State>>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let sock = match open_port() {
-            Ok(s) => s,
-            Err(e) => {
-                state.lock().unwrap().problem = Some(match e.kind() {
-                    std::io::ErrorKind::AddrInUse => {
-                        "Suara is already open on this PC. Look for it on the taskbar, and close this window.".into()
-                    }
-                    _ => format!("Windows will not let Suara listen for the iPad: {e}"),
-                });
-                return Self { stop, threads: vec![] };
-            }
-        };
-        // Only now: another Suara that is open would lose the microphone it is using
-        mic::AsDefault::recover();
-        let jitter = Arc::new(Mutex::new(Jitter::default()));
-        let net = {
-            let (code, state, jitter, stop) = (code.to_string(), state.clone(), jitter.clone(), stop.clone());
-            std::thread::spawn(move || serve(sock, &code, &state, &jitter, &stop))
-        };
-        let sound = {
-            let (state, stop) = (state.clone(), stop.clone());
-            std::thread::spawn(move || tend(&state, &jitter, &stop))
-        };
-        Self { stop, threads: vec![net, sound] }
+        let (code, state, end) = (code.to_string(), state.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let Some(sock) = wait_for_port(&state, &end) else { return };
+            // Only now: another Suara that is open would lose the microphone it is using
+            mic::AsDefault::recover();
+            let jitter = Arc::new(Mutex::new(Jitter::default()));
+            std::thread::scope(|s| {
+                s.spawn(|| serve(sock, &code, &state, &jitter, &end));
+                tend(&state, &jitter, &end);
+            });
+        });
+        Self { stop, thread: Some(thread) }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
+        if let Some(t) = self.thread.take() {
             let _ = t.join(); // puts the normal microphone back before we exit
         }
     }
@@ -329,7 +345,7 @@ impl eframe::App for App {
                 ui.style_mut().spacing.item_spacing.y = 8.0;
                 ui.horizontal(|ui| {
                     ui.heading("Suara");
-                    ui.weak(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR")));
+                    ui.weak(env!("CARGO_PKG_VERSION"));
                 });
                 if let Some(p) = &s.problem {
                     ui.colored_label(RED, p);
@@ -442,10 +458,36 @@ fn main() {
         // No graphics driver the window can be drawn with: everything else still works.
         let _running = Running::start(&code, &state);
         std::thread::sleep(Duration::from_secs(4));
-        let trouble = state.lock().unwrap().trouble.clone();
+        let s = state.lock().unwrap().clone();
+        let missing = s.problem.unwrap_or(s.trouble);
         system::message(&format!(
-            "Suara is running. Pairing code for the iPad:\n\n{}\n\n{trouble}\n\nLeave this message open: closing it closes Suara.",
+            "Suara is running. Pairing code for the iPad:\n\n{}\n\n{missing}\n\nLeave this message open: closing it closes Suara.",
             crypto::pretty_code(&code)
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    /// What open_port uses, kept on this PC: the iPad mostly comes over IPv4.
+    #[test]
+    fn hears_and_answers_an_ipad_on_ipv4() {
+        let here = Ipv4Addr::LOCALHOST;
+        let pc = both_kinds(here.to_ipv6_mapped(), 0).unwrap();
+        let pad = UdpSocket::bind((here, 0)).unwrap();
+        pad.connect((here, pc.local_addr().unwrap().port())).unwrap();
+        for s in [&pc, &pad] {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        let mut b = [0; 8];
+        pad.send(b"hello").unwrap();
+        let (n, from) = pc.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], b"hello");
+        pc.send_to(b"welcome", from).unwrap();
+        let n = pad.recv(&mut b).unwrap();
+        assert_eq!(&b[..n], b"welcome");
     }
 }
